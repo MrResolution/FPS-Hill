@@ -3,9 +3,10 @@
  * crosshair, hit markers, damage indicators and banners.
  */
 import React, { useEffect, useRef } from 'react';
-import { Cross } from 'lucide-react';
+import { Cross, Maximize2, Minimize2 } from 'lucide-react';
 import type { HudSnapshot } from '../game/FpsEngine';
 import { KeyCap } from './primitives';
+import { useFullscreen } from './fullscreen';
 
 const TAU = Math.PI * 2;
 const wrapDeg = (d: number) => ((d % 360) + 540) % 360 - 180;
@@ -25,6 +26,7 @@ export function Hud({
 }): React.ReactElement {
   const hpPct = Math.max(0, Math.min(100, (hud.hp / hud.maxHp) * 100));
   const low = hpPct <= 30;
+  const { isFullscreen, isSupported, isStandalone, isTouch, toggle } = useFullscreen();
 
   return (
     <div className="fixed inset-0 pointer-events-none z-20 select-none">
@@ -57,9 +59,21 @@ export function Hud({
       <Compass hud={hud} />
       <MissionStatus hud={hud} />
       <KillFeed hud={hud} />
-      {showFps && (
-        <div className="absolute top-4 right-5 font-mono-tabular text-xs text-white/70 ui-text-shadow">{hud.fps} FPS</div>
-      )}
+      <div className="absolute top-4 right-5 flex items-center gap-3">
+        {showFps && (
+          <div className="font-mono-tabular text-xs text-white/70 ui-text-shadow">{hud.fps} FPS</div>
+        )}
+        {isTouch && isSupported && !isStandalone && (
+          <button
+            type="button"
+            onClick={toggle}
+            aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+            className="pointer-events-auto ui-panel ui-cut-sm p-2 text-white/85 hover:text-white active:scale-95 transition-transform"
+          >
+            {isFullscreen ? <Minimize2 className="w-4 h-4 text-[var(--ui-accent)]" /> : <Maximize2 className="w-4 h-4 text-[var(--ui-accent)]" />}
+          </button>
+        )}
+      </div>
 
       {showDamageNumbers && <DamageNumbers hud={hud} />}
       <DamageDirection hud={hud} />

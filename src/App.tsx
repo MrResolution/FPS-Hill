@@ -8,6 +8,7 @@ import { SettingsMenu, type SettingsTab } from './ui/SettingsMenu';
 import { Hud } from './ui/Hud';
 import { MapOverlay } from './ui/MapOverlay';
 import { loadRecord, loadSettings, saveRecord, saveSettings, type GameSettings, type PersonalRecord } from './ui/settings';
+import { enterFullscreen, isTouchDevice } from './ui/fullscreen';
 import { playUiSound, setUiAudioHandler } from './ui/uiAudio';
 
 const INITIAL_HUD: HudSnapshot = {
@@ -189,7 +190,7 @@ export default function App(): React.ReactElement {
   const showDeath = !loading && hud.state === 'GAMEOVER' && !settingsOpen;
 
   return (
-    <div className="relative w-screen h-screen overflow-hidden bg-black select-none">
+    <div className="relative w-screen h-dvh overflow-hidden bg-black select-none">
       <div ref={canvasMountRef} className="fixed inset-0 w-full h-full z-0" />
 
       {!loading && hud.state === 'PLAYING' && (
@@ -208,7 +209,10 @@ export default function App(): React.ReactElement {
           enabled={showTitle}
           record={record}
           gamepadName={hud.gamepadConnected ? hud.gamepadName : null}
-          onPlay={() => e.current?.startGame()}
+          onPlay={() => {
+            if (isTouchDevice()) void enterFullscreen();
+            e.current?.startGame();
+          }}
           onSettings={() => openSettings('gameplay')}
           onControls={() => openSettings('controls')}
         />

@@ -4,6 +4,7 @@ import { HintBar, KeyCap, SectionLabel, Segmented, SettingRow, Slider, Toggle, S
 import { DEFAULT_SETTINGS, type GameSettings } from './settings';
 import { useMenuNav } from './useMenuNav';
 import { playUiSound } from './uiAudio';
+import { useFullscreen } from './fullscreen';
 import type { FpsGameEngine } from '../game/FpsEngine';
 import type { GamepadLayout } from '../game/GamepadManager';
 import type { QualityPreset } from '../game/MapGenerator';
@@ -47,6 +48,7 @@ export function SettingsMenu({
   onClose: () => void;
 }): React.ReactElement {
   const root = useRef<HTMLDivElement | null>(null);
+  const { isFullscreen, isSupported, isStandalone, needsIosHomeScreenHint, toggle } = useFullscreen();
   const set = <K extends keyof GameSettings>(k: K, v: GameSettings[K]) => onChange({ ...settings, [k]: v });
   const cycleTab = (dir: -1 | 1) => {
     const i = TABS.findIndex((t) => t.id === tab);
@@ -131,6 +133,28 @@ export function SettingsMenu({
 
           {tab === 'graphics' && (
             <>
+              <SectionLabel>Display</SectionLabel>
+              <SettingRow
+                label="Fullscreen"
+                hint={
+                  isStandalone
+                    ? 'Running in standalone fullscreen mode.'
+                    : needsIosHomeScreenHint
+                    ? 'On iPhone Safari, tap Share → Add to Home Screen for fullscreen.'
+                    : isSupported
+                    ? 'Expands the game edge-to-edge and locks landscape on mobile/tablet.'
+                    : 'Not supported by this browser.'
+                }
+              >
+                <Toggle
+                  value={isFullscreen}
+                  onChange={() => {
+                    if (isSupported && !isStandalone) toggle();
+                  }}
+                />
+              </SettingRow>
+
+              <div className="h-6" />
               <SectionLabel>Quality</SectionLabel>
               <SettingRow
                 label="Graphics preset"
