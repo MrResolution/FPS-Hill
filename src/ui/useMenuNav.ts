@@ -6,6 +6,7 @@
  */
 import { useEffect, useRef } from 'react';
 import type { FpsGameEngine } from '../game/FpsEngine';
+import { playUiSound } from './uiAudio';
 
 interface NavOptions {
   enabled: boolean;
@@ -41,6 +42,9 @@ export function useMenuNav(engine: React.RefObject<FpsGameEngine | null>, opts: 
       if (items.length === 0) return;
       const idx = items.indexOf(document.activeElement as HTMLElement);
       const next = idx < 0 ? 0 : (idx + dir + items.length) % items.length;
+      if (items[next] !== document.activeElement) {
+        playUiSound('hover');
+      }
       items[next].focus();
     };
 
@@ -100,7 +104,16 @@ export function useMenuNav(engine: React.RefObject<FpsGameEngine | null>, opts: 
       }
       raf = requestAnimationFrame(loop);
     };
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Tab' || ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
+        playUiSound('hover');
+      }
+    };
+    window.addEventListener('keydown', onKey);
     raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      cancelAnimationFrame(raf);
+    };
   }, [opts.enabled, engine]);
 }

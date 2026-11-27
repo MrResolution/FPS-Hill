@@ -3,6 +3,7 @@ import { Gamepad2 } from 'lucide-react';
 import { HintBar, KeyCap, SectionLabel, Segmented, SettingRow, Slider, Toggle, SecondaryButton } from './primitives';
 import { DEFAULT_SETTINGS, type GameSettings } from './settings';
 import { useMenuNav } from './useMenuNav';
+import { playUiSound } from './uiAudio';
 import type { FpsGameEngine } from '../game/FpsEngine';
 import type { QualityPreset } from '../game/MapGenerator';
 
@@ -46,6 +47,7 @@ export function SettingsMenu({
   const set = <K extends keyof GameSettings>(k: K, v: GameSettings[K]) => onChange({ ...settings, [k]: v });
   const cycleTab = (dir: -1 | 1) => {
     const i = TABS.findIndex((t) => t.id === tab);
+    playUiSound('tab');
     onTab(TABS[(i + dir + TABS.length) % TABS.length].id);
   };
   useMenuNav(engine, { enabled, root, onBack: onClose, onShoulder: cycleTab });
@@ -60,7 +62,7 @@ export function SettingsMenu({
             <div className="font-display text-xs tracking-[0.35em] text-[var(--ui-accent)] uppercase mb-1">Options</div>
             <div className="font-display text-4xl font-bold tracking-[0.16em] text-white uppercase">Settings</div>
           </div>
-          <SecondaryButton onClick={() => onChange({ ...DEFAULT_SETTINGS })}>Reset to defaults</SecondaryButton>
+          <SecondaryButton onClick={() => onChange({ ...DEFAULT_SETTINGS })} sound="back">Reset to defaults</SecondaryButton>
         </div>
 
         {/* Tabs */}
@@ -72,7 +74,11 @@ export function SettingsMenu({
             <button
               data-nav
               key={t.id}
-              onClick={() => onTab(t.id)}
+              onMouseEnter={() => playUiSound('hover')}
+              onClick={() => {
+                if (t.id !== tab) playUiSound('tab');
+                onTab(t.id);
+              }}
               className={`relative px-5 py-3 font-display text-sm font-semibold tracking-[0.2em] uppercase transition-colors cursor-pointer focus:text-white ${
                 tab === t.id ? 'text-white' : 'text-white/45 hover:text-white/80'
               }`}

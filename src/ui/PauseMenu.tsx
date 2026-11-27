@@ -1,6 +1,7 @@
 import React, { useRef, useState } from 'react';
 import { HintBar, MenuItem, PrimaryButton, SecondaryButton } from './primitives';
 import { useMenuNav } from './useMenuNav';
+import { playUiSound } from './uiAudio';
 import type { FpsGameEngine, HudSnapshot } from '../game/FpsEngine';
 
 export function StatTile({ label, value, accent }: { label: string; value: React.ReactNode; accent?: boolean }): React.ReactElement {
@@ -34,8 +35,15 @@ export function PauseMenu({
   useMenuNav(engine, {
     enabled,
     root,
-    onBack: () => (confirm ? setConfirm(null) : onResume()),
-    onStart: onResume,
+    onBack: () => {
+      playUiSound('back');
+      if (confirm) setConfirm(null);
+      else onResume();
+    },
+    onStart: () => {
+      playUiSound('confirm');
+      onResume();
+    },
   });
 
   return (
@@ -53,7 +61,7 @@ export function PauseMenu({
         className="absolute left-[6vw] top-[36vh] w-[min(420px,80vw)] flex flex-col gap-1 ui-rise-in"
         style={{ animationDelay: '60ms' }}
       >
-        <MenuItem label="Resume" onClick={onResume} autoFocus />
+        <MenuItem label="Resume" onClick={onResume} sound="confirm" autoFocus />
         <MenuItem label="Settings" onClick={onSettings} />
         <MenuItem label="Restart mission" sub="Start again from wave 1" onClick={() => setConfirm('restart')} />
         <MenuItem label="Quit to main menu" onClick={() => setConfirm('quit')} danger />
@@ -123,7 +131,7 @@ export function ConfirmDialog({
         <div className="font-display text-2xl font-bold tracking-wider text-white uppercase mb-2">{title}</div>
         <p className="text-sm text-white/70 mb-6">{body}</p>
         <div className="flex gap-3 justify-end">
-          <SecondaryButton onClick={onCancel} autoFocus>
+          <SecondaryButton onClick={onCancel} sound="back" autoFocus>
             Cancel
           </SecondaryButton>
           <PrimaryButton onClick={onConfirm}>{confirmLabel}</PrimaryButton>

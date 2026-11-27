@@ -37,7 +37,7 @@ export function TitleScreen({
       </div>
 
       <nav className="absolute left-[6vw] top-[42vh] w-[min(420px,80vw)] flex flex-col gap-1 ui-rise-in" style={{ animationDelay: '80ms' }}>
-        <MenuItem label="Deploy" sub="Start a new mission" onClick={onPlay} autoFocus />
+        <MenuItem label="Deploy" sub="Start a new mission" onClick={onPlay} sound="confirm" autoFocus />
         <MenuItem label="Settings" sub="Controls, graphics and audio" onClick={onSettings} />
         <MenuItem label="Controls" sub="Keyboard, mouse and controller" onClick={onControls} />
       </nav>

@@ -8,6 +8,7 @@ import { SettingsMenu, type SettingsTab } from './ui/SettingsMenu';
 import { Hud } from './ui/Hud';
 import { MapOverlay } from './ui/MapOverlay';
 import { loadRecord, loadSettings, saveRecord, saveSettings, type GameSettings, type PersonalRecord } from './ui/settings';
+import { playUiSound, setUiAudioHandler } from './ui/uiAudio';
 
 const INITIAL_HUD: HudSnapshot = {
   state: 'START',
@@ -75,9 +76,11 @@ export default function App(): React.ReactElement {
     const engine = new FpsGameEngine(mount, (snapshot) => setHud(snapshot));
     engineRef.current = engine;
     engine.applySettings(loadSettings());
+    setUiAudioHandler((type) => engine.audio.playUiSound(type));
     // Dev only: expose the engine for console profiling (stripped from production builds)
     if (import.meta.env.DEV) (window as unknown as { __engine: FpsGameEngine }).__engine = engine;
     return () => {
+      setUiAudioHandler(null);
       engine.dispose();
       engineRef.current = null;
     };
@@ -127,8 +130,14 @@ export default function App(): React.ReactElement {
   // ---- Tactical map: M key, or View/Back on a controller ----
   useEffect(() => {
     if (hud.state !== 'PLAYING') return;
+    const toggleMap = () => {
+      setMapOpen((m) => {
+        playUiSound(m ? 'back' : 'tab');
+        return !m;
+      });
+    };
     const onKey = (e: KeyboardEvent) => {
-      if (e.code === 'KeyM' && !e.repeat && !settingsOpen) setMapOpen((m) => !m);
+      if (e.code === 'KeyM' && !e.repeat && !settingsOpen) toggleMap();
     };
     window.addEventListener('keydown', onKey);
     let raf = 0;
@@ -136,7 +145,7 @@ export default function App(): React.ReactElement {
     const poll = () => {
       const t = engineRef.current?.getGamepadTelemetry();
       const back = Boolean(t?.connected && t.buttons.back);
-      if (back && !prevBack) setMapOpen((m) => !m);
+      if (back && !prevBack) toggleMap();
       prevBack = back;
       raf = requestAnimationFrame(poll);
     };
@@ -147,18 +156,23 @@ export default function App(): React.ReactElement {
     };
   }, [hud.state, settingsOpen]);
 
+  const closeSettings = useCallback(() => {
+    playUiSound('back');
+    setSettingsOpen(false);
+  }, []);
+
   // ---- Esc closes settings ----
   useEffect(() => {
     if (!settingsOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        setSettingsOpen(false);
+        closeSettings();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [settingsOpen]);
+  }, [settingsOpen, closeSettings]);
 
   const openSettings = (tab: SettingsTab = 'gameplay') => {
     if (document.pointerLockElement) document.exitPointerLock();
@@ -232,7 +246,7 @@ export default function App(): React.ReactElement {
           onChange={updateSettings}
           activeQuality={hud.quality}
           gamepadName={hud.gamepadConnected ? hud.gamepadName : null}
-          onClose={() => setSettingsOpen(false)}
+          onClose={closeSettings}
         />
       )}
 

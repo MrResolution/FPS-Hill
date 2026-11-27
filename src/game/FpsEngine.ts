@@ -14,6 +14,7 @@ import {
 } from './GamepadManager';
 import { Enemy, PLAYER_EYE_HEIGHT } from './Enemy';
 import { PostFX, ResolutionScaler } from './PostFX';
+import type { UiSoundType } from '../ui/uiAudio';
 
 export { Enemy };
 
@@ -147,6 +148,11 @@ export class AudioManager {
   // Procedural fallback wind/water nodes while MP3s decode
   private windGain: GainNode | null = null;
   private waterAmbGain: GainNode | null = null;
+
+  // Reusable white-noise buffer for procedural impacts, deaths & UI micro-clicks
+  private noiseBuffer: AudioBuffer | null = null;
+  private lastUiHoverTime = 0;
+  private lastUiSliderTime = 0;
 
   public isMuted = false;
   private masterLevel = 0.65;
@@ -294,6 +300,15 @@ export class AudioManager {
       }
 
       this.initFallbackValleyAmbience();
+
+      // Pre-allocate reusable 0.5s white noise buffer for transient SFX
+      const nLen = Math.floor(this.ctx.sampleRate * 0.5);
+      const nBuf = this.ctx.createBuffer(1, nLen, this.ctx.sampleRate);
+      const nData = nBuf.getChannelData(0);
+      for (let i = 0; i < nLen; i++) {
+        nData[i] = Math.random() * 2 - 1;
+      }
+      this.noiseBuffer = nBuf;
 
       // Decode any raw buffers that already finished fetching
       (Object.keys(SOUND_URLS) as (keyof typeof SOUND_URLS)[]).forEach((key) => {
@@ -798,21 +813,501 @@ export class AudioManager {
     });
   }
 
-  public playWaveStart(): void {
-    if (this.isMuted || !this.ctx || !this.reverbSend || !this.dryBus) return;
-    const now = this.ctx.currentTime;
-    const osc = this.ctx.createOscillator();
+  private spawnNoiseBurst(
+    startTime: number,
+    duration: number,
+    filterType: BiquadFilterType,
+    freqStart: number,
+    freqEnd: number,
+    q: number,
+    gainPeak: number,
+    destination: AudioNode,
+    pan = 0,
+    reverbAmt = 0
+  ): void {
+    if (!this.ctx || !this.noiseBuffer) return;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    src.playbackRate.value = 0.92 + Math.random() * 0.16;
+
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = filterType;
+    filter.frequency.setValueAtTime(freqStart, startTime);
+    if (freqEnd !== freqStart) {
+      filter.frequency.exponentialRampToValueAtTime(Math.max(20, freqEnd), startTime + duration);
+    }
+    filter.Q.value = q;
+
     const gain = this.ctx.createGain();
-    osc.type = 'sawtooth';
-    osc.frequency.setValueAtTime(196, now);
-    osc.frequency.exponentialRampToValueAtTime(293.66, now + 0.42);
-    gain.gain.setValueAtTime(0.28, now);
-    gain.gain.exponentialRampToValueAtTime(0.005, now + 0.48);
-    osc.connect(gain);
-    gain.connect(this.dryBus);
-    gain.connect(this.reverbSend);
-    osc.start(now);
-    osc.stop(now + 0.5);
+    gain.gain.setValueAtTime(0.001, startTime);
+    gain.gain.linearRampToValueAtTime(gainPeak, startTime + Math.min(0.012, duration * 0.2));
+    gain.gain.exponentialRampToValueAtTime(0.001, startTime + duration);
+
+    src.connect(filter);
+    filter.connect(gain);
+
+    if (pan !== 0 && this.ctx.createStereoPanner) {
+      const panner = this.ctx.createStereoPanner();
+      panner.pan.value = THREE.MathUtils.clamp(pan, -0.95, 0.95);
+      gain.connect(panner);
+      panner.connect(destination);
+    } else {
+      gain.connect(destination);
+    }
+
+    if (reverbAmt > 0 && this.reverbSend) {
+      const rev = this.ctx.createGain();
+      rev.gain.value = reverbAmt;
+      gain.connect(rev);
+      rev.connect(this.reverbSend);
+    }
+
+    const offset = Math.random() * Math.max(0.01, this.noiseBuffer.duration - duration - 0.02);
+    src.start(startTime, offset, duration + 0.02);
+  }
+
+  /** Wave / hostile spawn cue: tactical comms double-chirp + valley brass swell + sub drop. */
+  public playWaveStart(): void {
+    if (this.isMuted || !this.ctx || !this.reverbSend || !this.dryBus || !this.saturator) return;
+    const now = this.ctx.currentTime;
+
+    // 1. Encrypted tactical radar double-ping + radio squelch tail
+    this.spawnNoiseBurst(now, 0.06, 'bandpass', 2400, 1800, 2.5, 0.075, this.dryBus, 0, 0.25);
+    const pings = [
+      { t: 0.0, f1: 1174.66, f2: 1318.51, dur: 0.055, vol: 0.11 },
+      { t: 0.085, f1: 1479.98, f2: 1760.0, dur: 0.08, vol: 0.13 },
+    ];
+    for (const p of pings) {
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(p.f1, now + p.t);
+      osc.frequency.exponentialRampToValueAtTime(p.f2, now + p.t + p.dur);
+      g.gain.setValueAtTime(0.001, now + p.t);
+      g.gain.linearRampToValueAtTime(p.vol, now + p.t + 0.006);
+      g.gain.exponentialRampToValueAtTime(0.001, now + p.t + p.dur);
+      osc.connect(g);
+      g.connect(this.dryBus);
+      const rev = this.ctx.createGain();
+      rev.gain.value = 0.4;
+      g.connect(rev);
+      rev.connect(this.reverbSend);
+      osc.start(now + p.t);
+      osc.stop(now + p.t + p.dur + 0.01);
+    }
+
+    // 2. Filtered valley horn chord (D2 + A2 power fifth) sweeping warm lowpass
+    const hornFilter = this.ctx.createBiquadFilter();
+    hornFilter.type = 'lowpass';
+    hornFilter.Q.value = 1.6;
+    hornFilter.frequency.setValueAtTime(160, now + 0.06);
+    hornFilter.frequency.exponentialRampToValueAtTime(980, now + 0.28);
+    hornFilter.frequency.exponentialRampToValueAtTime(165, now + 1.15);
+
+    const hornGain = this.ctx.createGain();
+    hornGain.gain.setValueAtTime(0.001, now + 0.06);
+    hornGain.gain.linearRampToValueAtTime(0.24, now + 0.18);
+    hornGain.gain.exponentialRampToValueAtTime(0.001, now + 1.18);
+
+    const hornRev = this.ctx.createGain();
+    hornRev.gain.value = 0.55;
+    hornFilter.connect(hornGain);
+    hornGain.connect(this.dryBus);
+    hornGain.connect(hornRev);
+    hornRev.connect(this.reverbSend);
+
+    for (const freq of [73.42, 73.85, 110.0]) {
+      const osc = this.ctx.createOscillator();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(freq, now + 0.06);
+      osc.connect(hornFilter);
+      osc.start(now + 0.06);
+      osc.stop(now + 1.2);
+    }
+
+    // 3. Low sub-impact drop + air swell
+    const subOsc = this.ctx.createOscillator();
+    const subGain = this.ctx.createGain();
+    subOsc.type = 'sine';
+    subOsc.frequency.setValueAtTime(112, now + 0.12);
+    subOsc.frequency.exponentialRampToValueAtTime(36, now + 0.44);
+    subGain.gain.setValueAtTime(0.001, now + 0.12);
+    subGain.gain.linearRampToValueAtTime(0.36, now + 0.14);
+    subGain.gain.exponentialRampToValueAtTime(0.001, now + 0.46);
+    subOsc.connect(subGain);
+    subGain.connect(this.saturator);
+    subOsc.start(now + 0.12);
+    subOsc.stop(now + 0.48);
+  }
+
+  /** Player deploy / respawn cue: boots & rig thud, bolt latch, and optional spawn-protection shimmer. */
+  public playPlayerSpawn(isRespawn = false): void {
+    if (this.isMuted || !this.ctx || !this.dryBus || !this.saturator || !this.reverbSend) return;
+    const now = this.ctx.currentTime;
+
+    // 1. Boots touchdown + tactical gear settle
+    const thud = this.ctx.createOscillator();
+    const thudGain = this.ctx.createGain();
+    thud.type = 'sine';
+    thud.frequency.setValueAtTime(102, now);
+    thud.frequency.exponentialRampToValueAtTime(38, now + 0.16);
+    thudGain.gain.setValueAtTime(0.34, now);
+    thudGain.gain.exponentialRampToValueAtTime(0.001, now + 0.17);
+    thud.connect(thudGain);
+    thudGain.connect(this.saturator);
+    thud.start(now);
+    thud.stop(now + 0.18);
+
+    this.spawnNoiseBurst(now, 0.09, 'bandpass', 780, 520, 1.3, 0.15, this.dryBus);
+
+    // 2. Crisp mechanical rifle bolt / optic ready click-clack
+    const snaps = [
+      { t: 0.07, f1: 2450, f2: 980, dur: 0.025, vol: 0.12 },
+      { t: 0.15, f1: 1280, f2: 1760, dur: 0.045, vol: 0.09 },
+    ];
+    for (const s of snaps) {
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = s.t < 0.1 ? 'triangle' : 'sine';
+      osc.frequency.setValueAtTime(s.f1, now + s.t);
+      osc.frequency.exponentialRampToValueAtTime(s.f2, now + s.t + s.dur);
+      g.gain.setValueAtTime(s.vol, now + s.t);
+      g.gain.exponentialRampToValueAtTime(0.001, now + s.t + s.dur);
+      osc.connect(g);
+      g.connect(this.dryBus);
+      osc.start(now + s.t);
+      osc.stop(now + s.t + s.dur + 0.01);
+    }
+
+    // 3. Spawn protection / field re-entry harmonic shimmer
+    if (isRespawn) {
+      const notes = [587.33, 880.0, 1174.66];
+      notes.forEach((freq, idx) => {
+        if (!this.ctx || !this.dryBus || !this.reverbSend) return;
+        const t = now + 0.04 + idx * 0.048;
+        const osc = this.ctx.createOscillator();
+        const g = this.ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, t);
+        g.gain.setValueAtTime(0.001, t);
+        g.gain.linearRampToValueAtTime(0.11, t + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.001, t + 0.24);
+        osc.connect(g);
+        g.connect(this.dryBus);
+        const rev = this.ctx.createGain();
+        rev.gain.value = 0.5;
+        g.connect(rev);
+        rev.connect(this.reverbSend);
+        osc.start(t);
+        osc.stop(t + 0.25);
+      });
+    }
+  }
+
+  /** Enemy kill confirm + spatialized body collapse & weapon clatter. */
+  public playEnemyDeath(isHeadshot: boolean, distance: number, pan: number): void {
+    if (this.isMuted || !this.ctx || !this.dryBus || !this.saturator || !this.reverbSend) return;
+    const now = this.ctx.currentTime;
+    const distAtten = 1 / (1 + Math.max(0, distance) * 0.055);
+    const clampedPan = THREE.MathUtils.clamp(pan * 0.85, -0.95, 0.95);
+
+    // 1. Tactical kill-confirm punch & crisp chime (always clear regardless of range)
+    const confirmOsc = this.ctx.createOscillator();
+    const confirmGain = this.ctx.createGain();
+    confirmOsc.type = 'triangle';
+    confirmOsc.frequency.setValueAtTime(isHeadshot ? 1567.98 : 1046.5, now + 0.015);
+    confirmOsc.frequency.exponentialRampToValueAtTime(isHeadshot ? 2093.0 : 1318.51, now + 0.085);
+    confirmGain.gain.setValueAtTime(0.001, now + 0.015);
+    confirmGain.gain.linearRampToValueAtTime(isHeadshot ? 0.18 : 0.14, now + 0.022);
+    confirmGain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
+    confirmOsc.connect(confirmGain);
+    confirmGain.connect(this.dryBus);
+    confirmOsc.start(now + 0.015);
+    confirmOsc.stop(now + 0.12);
+
+    // 2. Lethal impact crunch / headshot helmet crack (spatialized)
+    if (isHeadshot) {
+      this.spawnNoiseBurst(
+        now,
+        0.065,
+        'bandpass',
+        3600,
+        1400,
+        1.5,
+        0.26 * Math.max(0.3, distAtten),
+        this.dryBus,
+        clampedPan,
+        0.35
+      );
+    }
+    const impactOsc = this.ctx.createOscillator();
+    const impactGain = this.ctx.createGain();
+    impactOsc.type = 'sine';
+    impactOsc.frequency.setValueAtTime(165, now);
+    impactOsc.frequency.exponentialRampToValueAtTime(42, now + 0.12);
+    impactGain.gain.setValueAtTime(0.32 * Math.max(0.25, distAtten), now);
+    impactGain.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
+    impactOsc.connect(impactGain);
+    impactGain.connect(this.saturator);
+    impactOsc.start(now);
+    impactOsc.stop(now + 0.14);
+
+    // 3. Delayed body collapse thud & rifle drop clatter (synced to ~0.44s into death fall)
+    if (distance < 65) {
+      const fallT = now + 0.42 + Math.random() * 0.08;
+      const fallLevel = Math.max(0.05, 0.34 * distAtten);
+
+      this.spawnNoiseBurst(fallT, 0.13, 'lowpass', 360, 120, 0.9, fallLevel, this.dryBus, clampedPan, 0.3);
+
+      const bodyThud = this.ctx.createOscillator();
+      const bodyGain = this.ctx.createGain();
+      bodyThud.type = 'sine';
+      bodyThud.frequency.setValueAtTime(84, fallT);
+      bodyThud.frequency.exponentialRampToValueAtTime(28, fallT + 0.15);
+      bodyGain.gain.setValueAtTime(fallLevel * 0.9, fallT);
+      bodyGain.gain.exponentialRampToValueAtTime(0.001, fallT + 0.16);
+      if (this.ctx.createStereoPanner) {
+        const pNode = this.ctx.createStereoPanner();
+        pNode.pan.value = clampedPan;
+        bodyThud.connect(bodyGain);
+        bodyGain.connect(pNode);
+        pNode.connect(this.dryBus);
+      } else {
+        bodyThud.connect(bodyGain);
+        bodyGain.connect(this.dryBus);
+      }
+      bodyThud.start(fallT);
+      bodyThud.stop(fallT + 0.17);
+
+      // Rifle clatter on impact
+      const clatterT = fallT + 0.05;
+      const clatterOsc = this.ctx.createOscillator();
+      const clatterGain = this.ctx.createGain();
+      clatterOsc.type = 'triangle';
+      clatterOsc.frequency.setValueAtTime(1950 + Math.random() * 350, clatterT);
+      clatterOsc.frequency.exponentialRampToValueAtTime(720, clatterT + 0.045);
+      clatterGain.gain.setValueAtTime(0.09 * distAtten, clatterT);
+      clatterGain.gain.exponentialRampToValueAtTime(0.001, clatterT + 0.05);
+      clatterOsc.connect(clatterGain);
+      clatterGain.connect(this.dryBus);
+      clatterOsc.start(clatterT);
+      clatterOsc.stop(clatterT + 0.055);
+    }
+  }
+
+  /** Cinematic K.I.A. / player death sequence: fatal crunch, blackout drone, ear ring, heartbeat & radio loss. */
+  public playPlayerDeath(): void {
+    if (this.isMuted || !this.ctx || !this.dryBus || !this.saturator || !this.reverbSend) return;
+    const now = this.ctx.currentTime;
+
+    // 1. Fatal impact punch + lowpass crunch
+    const punch = this.ctx.createOscillator();
+    const punchGain = this.ctx.createGain();
+    punch.type = 'sine';
+    punch.frequency.setValueAtTime(138, now);
+    punch.frequency.exponentialRampToValueAtTime(26, now + 0.36);
+    punchGain.gain.setValueAtTime(0.75, now);
+    punchGain.gain.exponentialRampToValueAtTime(0.001, now + 0.38);
+    punch.connect(punchGain);
+    punchGain.connect(this.saturator);
+    punch.start(now);
+    punch.stop(now + 0.4);
+
+    this.spawnNoiseBurst(now, 0.24, 'lowpass', 1100, 190, 1.2, 0.45, this.saturator, 0, 0.35);
+
+    // 2. Descending blackout drone
+    const drone = this.ctx.createOscillator();
+    const droneFilter = this.ctx.createBiquadFilter();
+    const droneGain = this.ctx.createGain();
+    drone.type = 'sawtooth';
+    drone.frequency.setValueAtTime(116, now + 0.04);
+    drone.frequency.exponentialRampToValueAtTime(41, now + 1.35);
+    droneFilter.type = 'lowpass';
+    droneFilter.frequency.setValueAtTime(340, now + 0.04);
+    droneFilter.frequency.exponentialRampToValueAtTime(90, now + 1.35);
+    droneGain.gain.setValueAtTime(0.001, now + 0.04);
+    droneGain.gain.linearRampToValueAtTime(0.28, now + 0.1);
+    droneGain.gain.exponentialRampToValueAtTime(0.001, now + 1.4);
+    drone.connect(droneFilter);
+    droneFilter.connect(droneGain);
+    droneGain.connect(this.dryBus);
+    const droneRev = this.ctx.createGain();
+    droneRev.gain.value = 0.45;
+    droneGain.connect(droneRev);
+    droneRev.connect(this.reverbSend);
+    drone.start(now + 0.04);
+    drone.stop(now + 1.42);
+
+    // 3. Soft concussion ear-ringing fade
+    const ring = this.ctx.createOscillator();
+    const ringGain = this.ctx.createGain();
+    ring.type = 'sine';
+    ring.frequency.setValueAtTime(2380, now + 0.06);
+    ringGain.gain.setValueAtTime(0.001, now + 0.06);
+    ringGain.gain.linearRampToValueAtTime(0.048, now + 0.16);
+    ringGain.gain.exponentialRampToValueAtTime(0.001, now + 1.65);
+    ring.connect(ringGain);
+    ringGain.connect(this.dryBus);
+    ring.start(now + 0.06);
+    ring.stop(now + 1.68);
+
+    // 4. Two slowing heartbeat thumps + radio static squelch tail
+    for (const beatT of [0.28, 0.78]) {
+      const hb = this.ctx.createOscillator();
+      const hbGain = this.ctx.createGain();
+      hb.type = 'sine';
+      hb.frequency.setValueAtTime(64, now + beatT);
+      hb.frequency.exponentialRampToValueAtTime(32, now + beatT + 0.13);
+      hbGain.gain.setValueAtTime(beatT < 0.5 ? 0.34 : 0.2, now + beatT);
+      hbGain.gain.exponentialRampToValueAtTime(0.001, now + beatT + 0.14);
+      hb.connect(hbGain);
+      hbGain.connect(this.saturator);
+      hb.start(now + beatT);
+      hb.stop(now + beatT + 0.15);
+    }
+
+    this.spawnNoiseBurst(now + 0.92, 0.22, 'bandpass', 1900, 1200, 2.2, 0.08, this.dryBus, 0, 0.3);
+  }
+
+  /** Tactile military-UI clicks, hovers, toggles, tabs, and slider detents. */
+  public playUiSound(type: UiSoundType): void {
+    if (this.isMuted) return;
+
+    // Hover must never try to auto-start AudioContext before a user click/key gesture
+    if (type === 'hover') {
+      if (!this.ctx || this.ctx.state !== 'running') return;
+    } else {
+      this.init();
+    }
+
+    if (!this.ctx || !this.dryBus || this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+
+    if (type === 'hover') {
+      if (now - this.lastUiHoverTime < 0.032) return;
+      this.lastUiHoverTime = now;
+      this.spawnNoiseBurst(now, 0.012, 'bandpass', 2100, 1600, 2.4, 0.045, this.dryBus);
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(1480, now);
+      osc.frequency.exponentialRampToValueAtTime(1120, now + 0.016);
+      g.gain.setValueAtTime(0.045, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.018);
+      osc.connect(g);
+      g.connect(this.dryBus);
+      osc.start(now);
+      osc.stop(now + 0.02);
+      return;
+    }
+
+    if (type === 'slider') {
+      if (now - this.lastUiSliderTime < 0.038) return;
+      this.lastUiSliderTime = now;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(1540, now);
+      osc.frequency.exponentialRampToValueAtTime(1180, now + 0.014);
+      g.gain.setValueAtTime(0.085, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.016);
+      osc.connect(g);
+      g.connect(this.dryBus);
+      osc.start(now);
+      osc.stop(now + 0.018);
+      return;
+    }
+
+    if (type === 'click') {
+      this.spawnNoiseBurst(now, 0.014, 'bandpass', 2500, 1700, 2.0, 0.14, this.dryBus);
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(980, now);
+      osc.frequency.exponentialRampToValueAtTime(540, now + 0.028);
+      g.gain.setValueAtTime(0.18, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.032);
+      osc.connect(g);
+      g.connect(this.dryBus);
+      osc.start(now);
+      osc.stop(now + 0.035);
+      return;
+    }
+
+    if (type === 'confirm') {
+      this.spawnNoiseBurst(now, 0.015, 'bandpass', 2800, 2000, 2.2, 0.15, this.dryBus);
+      const notes = [
+        { t: 0.0, f: 587.33, dur: 0.06, vol: 0.15 },
+        { t: 0.038, f: 880.0, dur: 0.1, vol: 0.17 },
+      ];
+      for (const n of notes) {
+        const osc = this.ctx.createOscillator();
+        const g = this.ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(n.f, now + n.t);
+        g.gain.setValueAtTime(n.vol, now + n.t);
+        g.gain.exponentialRampToValueAtTime(0.001, now + n.t + n.dur);
+        osc.connect(g);
+        g.connect(this.dryBus);
+        if (this.reverbSend) {
+          const rev = this.ctx.createGain();
+          rev.gain.value = 0.12;
+          g.connect(rev);
+          rev.connect(this.reverbSend);
+        }
+        osc.start(now + n.t);
+        osc.stop(now + n.t + n.dur + 0.01);
+      }
+      return;
+    }
+
+    if (type === 'back') {
+      this.spawnNoiseBurst(now, 0.014, 'bandpass', 1500, 900, 1.8, 0.1, this.dryBus);
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(680, now);
+      osc.frequency.exponentialRampToValueAtTime(380, now + 0.055);
+      g.gain.setValueAtTime(0.15, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.06);
+      osc.connect(g);
+      g.connect(this.dryBus);
+      osc.start(now);
+      osc.stop(now + 0.065);
+      return;
+    }
+
+    if (type === 'toggleOn' || type === 'toggleOff') {
+      const on = type === 'toggleOn';
+      this.spawnNoiseBurst(now, 0.012, 'bandpass', on ? 2600 : 1700, on ? 3000 : 1200, 2.2, 0.11, this.dryBus);
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(on ? 640 : 840, now);
+      osc.frequency.exponentialRampToValueAtTime(on ? 1120 : 450, now + 0.045);
+      g.gain.setValueAtTime(0.16, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.05);
+      osc.connect(g);
+      g.connect(this.dryBus);
+      osc.start(now);
+      osc.stop(now + 0.055);
+      return;
+    }
+
+    if (type === 'tab') {
+      this.spawnNoiseBurst(now, 0.014, 'bandpass', 2200, 2800, 2.4, 0.11, this.dryBus);
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(1080, now);
+      osc.frequency.exponentialRampToValueAtTime(1440, now + 0.036);
+      g.gain.setValueAtTime(0.13, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.04);
+      osc.connect(g);
+      g.connect(this.dryBus);
+      osc.start(now);
+      osc.stop(now + 0.045);
+    }
   }
 }
 
@@ -1351,13 +1846,13 @@ export class Weapon {
     // 1. Load PBR Texture Set from /textures/*
     const armMat = new THREE.MeshStandardMaterial({
       name: 'arms',
-      map: loadTex('/textures/armColor.png', true),
-      normalMap: loadTex('/textures/armNormal.png', false),
+      map: loadTex('/textures/armColor.webp', true),
+      normalMap: loadTex('/textures/armNormal.webp', false),
       normalScale: new THREE.Vector2(0.85, 0.85),
-      roughnessMap: loadTex('/textures/armRoughness.png', false),
+      roughnessMap: loadTex('/textures/armRoughness.webp', false),
       roughness: 0.82,
       metalness: 0.04,
-      aoMap: loadTex('/textures/armAO.png', false),
+      aoMap: loadTex('/textures/armAO.webp', false),
       aoMapIntensity: 0.7,
       emissive: new THREE.Color(0x22140e),
       emissiveIntensity: 0.07,
@@ -1366,13 +1861,13 @@ export class Weapon {
 
     const rifleMat = new THREE.MeshStandardMaterial({
       name: 'Rifle',
-      map: loadTex('/textures/Rifle_albedo.jpeg', true),
-      normalMap: loadTex('/textures/Rifle_normal.jpeg', false),
-      roughnessMap: loadTex('/textures/Rifle_roughness.jpeg', false),
+      map: loadTex('/textures/Rifle_albedo.webp', true),
+      normalMap: loadTex('/textures/Rifle_normal.webp', false),
+      roughnessMap: loadTex('/textures/Rifle_roughness.webp', false),
       roughness: 0.85,
-      metalnessMap: loadTex('/textures/Rifle_metallic.jpeg', false),
+      metalnessMap: loadTex('/textures/Rifle_metallic.webp', false),
       metalness: 0.85,
-      aoMap: loadTex('/textures/Rifle_AO.jpeg', false),
+      aoMap: loadTex('/textures/Rifle_AO.webp', false),
       aoMapIntensity: 0.8,
       emissive: new THREE.Color(0x0f172a),
       emissiveIntensity: 0.08,
@@ -1380,11 +1875,11 @@ export class Weapon {
 
     const silencerMat = new THREE.MeshStandardMaterial({
       name: 'Silencer',
-      map: loadTex('/textures/Silencer_albedo.jpeg', true),
-      normalMap: loadTex('/textures/Silencer_normal.jpeg', false),
-      roughnessMap: loadTex('/textures/Silencer_roughness.jpeg', false),
+      map: loadTex('/textures/Silencer_albedo.webp', true),
+      normalMap: loadTex('/textures/Silencer_normal.webp', false),
+      roughnessMap: loadTex('/textures/Silencer_roughness.webp', false),
       roughness: 0.85,
-      metalnessMap: loadTex('/textures/Silencer_metallic.jpeg', false),
+      metalnessMap: loadTex('/textures/Silencer_metallic.webp', false),
       metalness: 0.85,
       emissive: new THREE.Color(0x0f172a),
       emissiveIntensity: 0.08,
@@ -1393,11 +1888,11 @@ export class Weapon {
     // Opaque EOTech Housing (clean PBR finish without lossy JPEG emissive block bleed)
     const scopeMat = new THREE.MeshStandardMaterial({
       name: 'Scope',
-      map: loadTex('/textures/Scope_albedo.jpeg', true),
-      normalMap: loadTex('/textures/ACRSketchfab_Scope_Normal.tga.png', false),
-      roughnessMap: loadTex('/textures/Scope_roughness.jpeg', false),
+      map: loadTex('/textures/Scope_albedo.webp', true),
+      normalMap: loadTex('/textures/ACRSketchfab_Scope_Normal.tga.webp', false),
+      roughnessMap: loadTex('/textures/Scope_roughness.webp', false),
       roughness: 0.82,
-      metalnessMap: loadTex('/textures/Scope_metallic.jpeg', false),
+      metalnessMap: loadTex('/textures/Scope_metallic.webp', false),
       metalness: 0.85,
       emissive: new THREE.Color(0x0f172a),
       emissiveIntensity: 0.08,
@@ -1420,11 +1915,11 @@ export class Weapon {
 
     const pmagMat = new THREE.MeshStandardMaterial({
       name: 'Pmag',
-      map: loadTex('/textures/Pmag_albedo.jpeg', true),
-      normalMap: loadTex('/textures/Pmag_normal.jpeg', false),
-      roughnessMap: loadTex('/textures/Pmag_roughness.jpeg', false),
+      map: loadTex('/textures/Pmag_albedo.webp', true),
+      normalMap: loadTex('/textures/Pmag_normal.webp', false),
+      roughnessMap: loadTex('/textures/Pmag_roughness.webp', false),
       roughness: 0.85,
-      metalnessMap: loadTex('/textures/Pmag_metallic.jpeg', false),
+      metalnessMap: loadTex('/textures/Pmag_metallic.webp', false),
       metalness: 0.85,
       emissive: new THREE.Color(0x0f172a),
       emissiveIntensity: 0.08,
@@ -2398,6 +2893,7 @@ export class FpsGameEngine {
     this.spawnProtection = 3;
     this.state = 'PLAYING';
     this.clock.getDelta();
+    this.audio.playPlayerSpawn(true);
     if (this.lastInputDevice !== 'gamepad') this.requestPointerLock();
     this.emitHud();
   }
@@ -3309,6 +3805,14 @@ export class FpsGameEngine {
 
         const killed = enemy.takeDamage(damage, this.camera.position, isHeadshot);
         if (killed) {
+          const edx = enemy.group.position.x - this.player.position.x;
+          const edz = enemy.group.position.z - this.player.position.z;
+          const eDist = Math.hypot(edx, edz);
+          const rightX = Math.cos(this.player.yaw);
+          const rightZ = -Math.sin(this.player.yaw);
+          const ePan = eDist > 0.01 ? THREE.MathUtils.clamp((edx * rightX + edz * rightZ) / eDist, -1, 1) : 0;
+          this.audio.playEnemyDeath(isHeadshot, eDist, ePan);
+
           this.kills++;
           if (isHeadshot) this.headshots++;
           const points = isHeadshot ? 150 : 100;
@@ -3359,14 +3863,9 @@ export class FpsGameEngine {
     this.lastAttackerPos.copy(attackerPos);
     this.damageAngleTimer = 1.1;
     // Bursts land several rounds quickly: one grunt per burst, not per bullet
-    const now = this.clock.elapsedTime;
-    if (now > this.hurtSoundCooldown) {
-      this.hurtSoundCooldown = now + 0.25;
-      this.audio.playHurt();
-    }
-    this.triggerGamepadRumble(140, 0.8, 0.45);
-
     if (this.player.hp <= 0) {
+      this.audio.playPlayerDeath();
+      this.triggerGamepadRumble(320, 1.0, 0.7);
       this.state = 'GAMEOVER';
       this.isMouseDown = false;
       this.clearScopeInput();
@@ -3374,7 +3873,15 @@ export class FpsGameEngine {
         document.exitPointerLock();
       }
       this.emitHud();
+      return;
     }
+
+    const now = this.clock.elapsedTime;
+    if (now > this.hurtSoundCooldown) {
+      this.hurtSoundCooldown = now + 0.25;
+      this.audio.playHurt();
+    }
+    this.triggerGamepadRumble(140, 0.8, 0.45);
   };
 
   /** Every enemy round: tracer from their muzzle plus a distance-attenuated gunshot. */
@@ -3473,6 +3980,7 @@ export class FpsGameEngine {
     this.audio.init();
     if (this.state === 'START' || this.state === 'GAMEOVER') {
       this.resetMatch();
+      this.audio.playPlayerSpawn(false);
     }
     this.state = 'PLAYING';
     this.clock.getDelta();
@@ -3499,6 +4007,7 @@ export class FpsGameEngine {
   public restartGame(): void {
     this.audio.init();
     this.resetMatch();
+    this.audio.playPlayerSpawn(false);
     this.state = 'PLAYING';
     this.clock.getDelta();
     if (this.lastInputDevice !== 'gamepad') {
@@ -3665,6 +4174,7 @@ export class FpsGameEngine {
     if (this.state === 'PLAYING') {
       // 1. Start / Options pauses game (Back / View opens the map: handled by the UI)
       if (pad.justPressed.start) {
+        this.audio.playUiSound('back');
         this.pauseGame();
         return;
       }
@@ -3888,6 +4398,7 @@ export class FpsGameEngine {
         this.isScopeToggled = false;
         this.syncScopeState();
       } else if (e.code === 'Escape') {
+        this.audio.playUiSound('back');
         this.pauseGame();
       }
     }

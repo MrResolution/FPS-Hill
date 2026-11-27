@@ -1,5 +1,6 @@
 /** Small shared UI building blocks for menus and the HUD. */
 import React from 'react';
+import { playUiSound, type UiSoundType } from './uiAudio';
 
 export function GameLogo({ size = 'lg' }: { size?: 'lg' | 'md' }): React.ReactElement {
   const big = size === 'lg';
@@ -38,6 +39,7 @@ export function MenuItem({
   danger,
   autoFocus,
   disabled,
+  sound = 'click',
 }: {
   label: string;
   sub?: string;
@@ -45,13 +47,20 @@ export function MenuItem({
   danger?: boolean;
   autoFocus?: boolean;
   disabled?: boolean;
+  sound?: UiSoundType;
 }): React.ReactElement {
   return (
     <button
       data-nav
       autoFocus={autoFocus}
       disabled={disabled}
-      onClick={onClick}
+      onMouseEnter={() => {
+        if (!disabled) playUiSound('hover');
+      }}
+      onClick={() => {
+        playUiSound(sound);
+        onClick();
+      }}
       className={`ui-menu-item group w-full text-left pl-5 pr-4 py-2.5 transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-default
         hover:bg-white/[0.06] focus-visible:bg-white/[0.08] focus:bg-white/[0.08]`}
     >
@@ -73,19 +82,27 @@ export function PrimaryButton({
   autoFocus,
   disabled,
   wide,
+  sound = 'confirm',
 }: {
   children: React.ReactNode;
   onClick: () => void;
   autoFocus?: boolean;
   disabled?: boolean;
   wide?: boolean;
+  sound?: UiSoundType;
 }): React.ReactElement {
   return (
     <button
       data-nav
       autoFocus={autoFocus}
       disabled={disabled}
-      onClick={onClick}
+      onMouseEnter={() => {
+        if (!disabled) playUiSound('hover');
+      }}
+      onClick={() => {
+        playUiSound(sound);
+        onClick();
+      }}
       className={`ui-cut relative overflow-hidden px-7 py-3 bg-[var(--ui-accent)] text-[#14100a] font-display font-bold text-sm tracking-[0.2em] uppercase
         hover:bg-[var(--ui-accent-strong)] focus:bg-[var(--ui-accent-strong)] focus:ring-2 focus:ring-white/70 transition-colors cursor-pointer
         disabled:opacity-40 disabled:cursor-default ${wide ? 'w-full' : ''}`}
@@ -100,17 +117,23 @@ export function SecondaryButton({
   onClick,
   autoFocus,
   wide,
+  sound = 'click',
 }: {
   children: React.ReactNode;
   onClick: () => void;
   autoFocus?: boolean;
   wide?: boolean;
+  sound?: UiSoundType;
 }): React.ReactElement {
   return (
     <button
       data-nav
       autoFocus={autoFocus}
-      onClick={onClick}
+      onMouseEnter={() => playUiSound('hover')}
+      onClick={() => {
+        playUiSound(sound);
+        onClick();
+      }}
       className={`ui-cut px-6 py-3 bg-white/[0.06] border border-white/15 text-white/85 font-display font-semibold text-sm tracking-[0.18em] uppercase
         hover:bg-white/[0.12] hover:text-white focus:bg-white/[0.14] focus:text-white transition-colors cursor-pointer ${wide ? 'w-full' : ''}`}
     >
@@ -175,7 +198,11 @@ export function Slider({
         step={step}
         value={value}
         style={{ ['--fill' as string]: `${fill}%` }}
-        onChange={(e) => onChange(Number(e.target.value))}
+        onMouseEnter={() => playUiSound('hover')}
+        onChange={(e) => {
+          playUiSound('slider');
+          onChange(Number(e.target.value));
+        }}
       />
       <span className="w-12 text-right font-mono-tabular text-sm text-white/90">{format ? format(value) : value}</span>
     </div>
@@ -188,7 +215,11 @@ export function Toggle({ value, onChange }: { value: boolean; onChange: (v: bool
       data-nav
       role="switch"
       aria-checked={value}
-      onClick={() => onChange(!value)}
+      onMouseEnter={() => playUiSound('hover')}
+      onClick={() => {
+        playUiSound(!value ? 'toggleOn' : 'toggleOff');
+        onChange(!value);
+      }}
       className={`relative w-24 h-8 ui-cut-sm font-display text-xs font-bold tracking-[0.2em] transition-colors cursor-pointer focus:ring-1 focus:ring-white/60 ${
         value ? 'bg-[var(--ui-accent)] text-[#14100a]' : 'bg-white/[0.07] text-white/60 border border-white/15'
       }`}
@@ -213,7 +244,11 @@ export function Segmented<T extends string>({
         <button
           data-nav
           key={o.value}
-          onClick={() => onChange(o.value)}
+          onMouseEnter={() => playUiSound('hover')}
+          onClick={() => {
+            if (o.value !== value) playUiSound('tab');
+            onChange(o.value);
+          }}
           className={`flex-1 py-2 text-[11px] font-display font-bold tracking-[0.16em] uppercase border transition-colors cursor-pointer -ml-px first:ml-0 focus:z-10 focus:ring-1 focus:ring-white/60 ${
             value === o.value
               ? 'bg-[var(--ui-accent)] text-[#14100a] border-[var(--ui-accent)]'

@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { HintBar, PrimaryButton, SecondaryButton } from './primitives';
 import { StatTile, ConfirmDialog } from './PauseMenu';
 import { useMenuNav } from './useMenuNav';
+import { playUiSound } from './uiAudio';
 import type { FpsGameEngine, HudSnapshot } from '../game/FpsEngine';
 
 const ROLE_NAMES: Record<string, string> = {
@@ -49,7 +50,12 @@ export function DeathScreen({
   useMenuNav(engine, {
     enabled,
     root,
-    onBack: () => setConfirmQuit((c) => !c),
+    onBack: () => {
+      setConfirmQuit((c) => {
+        playUiSound(c ? 'back' : 'click');
+        return !c;
+      });
+    },
   });
 
   const killer = hud.lastAttackerRole ? ROLE_NAMES[hud.lastAttackerRole] ?? 'Hostile' : 'Hostile fire';

@@ -1,0 +1,8 @@
+node_modules
+dist
+textures
+source
+Crate.fbx
+enemy-preview.html
+.env*
+*.log
