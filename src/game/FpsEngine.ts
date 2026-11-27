@@ -7,6 +7,11 @@ import {
   QualityPreset,
   MapCollider,
 } from './MapGenerator';
+import {
+  GamepadManager,
+  GamepadLayout,
+  GamepadTelemetry,
+} from './GamepadManager';
 
 export type GameState = 'START' | 'PLAYING' | 'PAUSED' | 'GAMEOVER';
 
@@ -67,6 +72,7 @@ export interface HudSnapshot {
   isMuted: boolean;
   gamepadConnected: boolean;
   gamepadName: string | null;
+  gamepadLayout: GamepadLayout | null;
   floatingDamages: FloatingDamage[];
   radarBlips: RadarBlip[];
 }
@@ -4243,7 +4249,11 @@ export class FpsGameEngine {
     }
     this.state = 'PLAYING';
     this.clock.getDelta();
-    this.requestPointerLock();
+    // Only request pointer lock for mouse/keyboard players — gamepad
+    // players look with the right stick and don't need it.
+    if (!this.gamepadConnected) {
+      this.requestPointerLock();
+    }
     this.emitHud();
   }
 
@@ -4251,7 +4261,9 @@ export class FpsGameEngine {
     this.audio.init();
     this.state = 'PLAYING';
     this.clock.getDelta();
-    this.requestPointerLock();
+    if (!this.gamepadConnected) {
+      this.requestPointerLock();
+    }
     this.emitHud();
   }
 
@@ -4260,7 +4272,9 @@ export class FpsGameEngine {
     this.resetMatch();
     this.state = 'PLAYING';
     this.clock.getDelta();
-    this.requestPointerLock();
+    if (!this.gamepadConnected) {
+      this.requestPointerLock();
+    }
     this.emitHud();
   }
 
@@ -4296,9 +4310,25 @@ export class FpsGameEngine {
   private gamepadSprintToggled = false;
   public gamepadConnected = false;
   public gamepadName: string | null = null;
-  private activeGamepadIndex: number | null = null;
-  private prevGamepadButtons: boolean[] = [];
+  public gamepadLayout: GamepadLayout | null = null;
+  private gamepadManager = new GamepadManager();
+  private isModalActive = false;
   private gamepadMove = { x: 0, z: 0, sprint: false, jump: false };
+
+  public setModalActive(active: boolean): void {
+    this.isModalActive = active;
+    if (active) {
+      this.clearScopeInput();
+    }
+  }
+
+  public getGamepadTelemetry(): GamepadTelemetry {
+    return this.gamepadManager.getTelemetry();
+  }
+
+  public testGamepadRumble(): Promise<boolean> {
+    return this.gamepadManager.triggerRumble(250, 0.75, 0.75);
+  }
 
   private syncScopeState(): void {
     this.weapon.setAds(this.isRmbDown || this.isGamepadAdsDown || this.isScopeToggled);
@@ -4317,214 +4347,120 @@ export class FpsGameEngine {
     this.weapon.setAds(false);
   }
 
-  private formatGamepadName(rawId: string): string {
-    const lower = rawId.toLowerCase();
-    if (lower.includes('dualsense') || lower.includes('dualshock') || lower.includes('playstation') || lower.includes('054c')) {
-      return 'PlayStation Controller';
-    }
-    if (lower.includes('xbox') || lower.includes('xinput') || lower.includes('045e')) {
-      return 'Xbox Controller';
-    }
-    if (lower.includes('nintendo') || lower.includes('pro controller') || lower.includes('057e')) {
-      return 'Pro Controller';
-    }
-    const clean = rawId.replace(/\s*\(.*?\)\s*/g, '').trim();
-    return clean.length > 0 && clean.length <= 26 ? clean : 'Gamepad Controller';
-  }
-
-  private onGamepadConnected = (e: GamepadEvent): void => {
-    this.activeGamepadIndex = e.gamepad.index;
-    this.gamepadConnected = true;
-    this.gamepadName = this.formatGamepadName(e.gamepad.id);
-    this.emitHud();
+  private onGamepadConnected = (): void => {
+    this.pollGamepad(0);
   };
 
-  private onGamepadDisconnected = (e: GamepadEvent): void => {
-    if (this.activeGamepadIndex === e.gamepad.index) {
-      this.activeGamepadIndex = null;
-    }
-    const pads = navigator.getGamepads ? navigator.getGamepads() : [];
-    const remaining = Array.from(pads).find((p): p is Gamepad => Boolean(p && p.connected));
-    if (remaining) {
-      this.activeGamepadIndex = remaining.index;
-      this.gamepadConnected = true;
-      this.gamepadName = this.formatGamepadName(remaining.id);
-    } else {
-      this.gamepadConnected = false;
-      this.gamepadName = null;
-      this.isGamepadFireDown = false;
-      this.isGamepadAdsDown = false;
-      this.gamepadSprintToggled = false;
-      this.gamepadMove.x = 0;
-      this.gamepadMove.z = 0;
-      this.gamepadMove.sprint = false;
-      this.gamepadMove.jump = false;
-      this.syncScopeState();
-    }
-    this.emitHud();
+  private onGamepadDisconnected = (): void => {
+    this.pollGamepad(0);
   };
 
-  private triggerGamepadRumble(durationMs: number, strongMagnitude: number, weakMagnitude: number): void {
-    if (!this.gamepadConnected || !navigator.getGamepads) return;
-    try {
-      const pads = navigator.getGamepads();
-      const pad =
-        (this.activeGamepadIndex !== null ? pads[this.activeGamepadIndex] : null) ||
-        Array.from(pads).find((p): p is Gamepad => Boolean(p && p.connected));
-      const actuator = (pad as unknown as {
-        vibrationActuator?: {
-          playEffect?: (
-            type: string,
-            params: {
-              startDelay: number;
-              duration: number;
-              weakMagnitude: number;
-              strongMagnitude: number;
-            }
-          ) => Promise<unknown>;
-        };
-      })?.vibrationActuator;
-      if (actuator && typeof actuator.playEffect === 'function') {
-        void actuator
-          .playEffect('dual-rumble', {
-            startDelay: 0,
-            duration: durationMs,
-            weakMagnitude: THREE.MathUtils.clamp(weakMagnitude, 0, 1),
-            strongMagnitude: THREE.MathUtils.clamp(strongMagnitude, 0, 1),
-          })
-          .catch(() => {});
-      }
-    } catch {
-      // Ignore rumble on unsupported hardware
-    }
+  private onWindowFocus = (): void => {
+    this.pollGamepad(0);
+  };
+
+  private triggerGamepadRumble(
+    durationMs: number,
+    strongMagnitude: number,
+    weakMagnitude: number
+  ): void {
+    void this.gamepadManager.triggerRumble(durationMs, strongMagnitude, weakMagnitude);
   }
 
-  private pollGamepad(dt: number): void {
-    if (typeof navigator === 'undefined' || typeof navigator.getGamepads !== 'function') return;
-    const pads = navigator.getGamepads();
-    let pad: Gamepad | null = null;
+  public pollGamepad(dt: number): void {
+    const pad = this.gamepadManager.poll();
 
-    if (this.activeGamepadIndex !== null && pads[this.activeGamepadIndex]?.connected) {
-      pad = pads[this.activeGamepadIndex];
-    } else {
-      for (let i = 0; i < pads.length; i++) {
-        const candidate = pads[i];
-        if (candidate && candidate.connected) {
-          pad = candidate;
-          this.activeGamepadIndex = candidate.index;
-          break;
-        }
-      }
-    }
+    const wasConnected = this.gamepadConnected;
+    this.gamepadConnected = Boolean(pad);
+    this.gamepadName = pad ? pad.name : null;
+    this.gamepadLayout = pad ? pad.layout : null;
 
-    if (!pad) {
-      if (this.gamepadConnected) {
-        this.gamepadConnected = false;
-        this.gamepadName = null;
-        this.emitHud();
-      }
-      this.gamepadMove.x = 0;
-      this.gamepadMove.z = 0;
-      this.gamepadMove.sprint = false;
-      this.gamepadMove.jump = false;
-      return;
-    }
-
-    if (!this.gamepadConnected) {
-      this.gamepadConnected = true;
-      this.gamepadName = this.formatGamepadName(pad.id);
+    if (wasConnected !== this.gamepadConnected) {
       this.emitHud();
     }
 
-    const isPressed = (idx: number, threshold = 0.5): boolean => {
-      const b = pad!.buttons[idx];
-      if (!b) return false;
-      return b.pressed || b.value >= threshold;
-    };
+    if (!pad) {
+      this.gamepadMove.x = 0;
+      this.gamepadMove.z = 0;
+      this.gamepadMove.sprint = false;
+      this.gamepadMove.jump = false;
+      this.isGamepadFireDown = false;
+      this.isGamepadAdsDown = false;
+      return;
+    }
 
-    const justPressed = (idx: number): boolean => {
-      const cur = isPressed(idx);
-      const prev = Boolean(this.prevGamepadButtons[idx]);
-      return cur && !prev;
-    };
+    // Suppress in-game actions if a full-screen modal (Settings or Atlas) is active
+    if (this.isModalActive) {
+      this.gamepadMove.x = 0;
+      this.gamepadMove.z = 0;
+      this.gamepadMove.sprint = false;
+      this.gamepadMove.jump = false;
+      this.isGamepadFireDown = false;
+      return;
+    }
 
     // Menu & modal controls when not actively in combat
     if (this.state === 'START' && !this.isGenerating) {
-      if (justPressed(0) || justPressed(9)) {
+      if (pad.justPressed.a || pad.justPressed.start) {
         this.startGame();
-      } else if (justPressed(3) || justPressed(15)) {
+      } else if (pad.justPressed.y || pad.justPressed.dpadRight) {
         this.regenerateNewSeed();
-      } else if (justPressed(8)) {
+      } else if (pad.justPressed.back) {
         this.toggleDebug();
       }
     } else if (this.state === 'PAUSED' && !this.isGenerating) {
-      if (justPressed(9) || justPressed(0) || justPressed(1)) {
+      if (pad.justPressed.start || pad.justPressed.a || pad.justPressed.b) {
         this.resumeGame();
-      } else if (justPressed(2)) {
+      } else if (pad.justPressed.x) {
         this.restartGame();
-      } else if (justPressed(3)) {
+      } else if (pad.justPressed.y) {
         this.regenerateNewSeed();
-      } else if (justPressed(8)) {
+      } else if (pad.justPressed.back) {
         this.toggleDebug();
-      } else if (justPressed(14) || justPressed(15)) {
+      } else if (pad.justPressed.dpadLeft || pad.justPressed.dpadRight) {
         const order: QualityPreset[] = ['LOW', 'MEDIUM', 'HIGH'];
         const curIdx = order.indexOf(this.quality);
-        const dir = justPressed(15) ? 1 : -1;
+        const dir = pad.justPressed.dpadRight ? 1 : -1;
         const nextPreset = order[(curIdx + dir + order.length) % order.length];
         this.setQuality(nextPreset);
       }
     } else if (this.state === 'GAMEOVER') {
-      if (justPressed(0) || justPressed(9)) {
+      if (pad.justPressed.a || pad.justPressed.start) {
         this.restartGame();
-      } else if (justPressed(3)) {
+      } else if (pad.justPressed.y) {
         this.regenerateNewSeed();
       }
     } else if (this.state === 'PLAYING') {
-      // 1. Start / Options (button 9) pauses game
-      if (justPressed(9)) {
+      // 1. Start / Options pauses game
+      if (pad.justPressed.start) {
         this.state = 'PAUSED';
         this.clearScopeInput();
         if (document.pointerLockElement) {
           document.exitPointerLock();
         }
         this.emitHud();
-        for (let i = 0; i < pad.buttons.length; i++) {
-          this.prevGamepadButtons[i] = isPressed(i);
-        }
         return;
       }
 
-      // 2. Back / Select (button 8) toggles F3 Debug & Heightmap
-      if (justPressed(8)) {
+      // 2. Back / Select toggles F3 Debug
+      if (pad.justPressed.back) {
         this.toggleDebug();
       }
 
-      // 3. D-Pad utilities: Left (14) = Mute Audio, Right (15) = New Seed (F4)
-      if (justPressed(14)) {
+      // 3. D-Pad utilities: Left = Mute Audio, Right = New Seed (F4)
+      if (pad.justPressed.dpadLeft) {
         this.audio.toggleMute();
         this.emitHud();
       }
-      if (justPressed(15)) {
+      if (pad.justPressed.dpadRight) {
         this.regenerateNewSeed();
       }
 
-      // 4. Left Stick (axes[0], axes[1]) Analog Movement with Radial Deadzone
-      const rawLx = pad.axes[0] ?? 0;
-      const rawLy = pad.axes[1] ?? 0;
-      const lMag = Math.hypot(rawLx, rawLy);
-      const moveDeadzone = 0.14;
-      if (lMag > moveDeadzone) {
-        const normL = Math.min(1, (lMag - moveDeadzone) / (1 - moveDeadzone));
-        this.gamepadMove.x = (rawLx / lMag) * normL;
-        this.gamepadMove.z = (rawLy / lMag) * normL;
-      } else {
-        this.gamepadMove.x = 0;
-        this.gamepadMove.z = 0;
-        this.gamepadSprintToggled = false;
-      }
+      // 4. Left Stick Analog Movement (deadzone & curve already applied in GamepadManager)
+      this.gamepadMove.x = pad.leftStick.x;
+      this.gamepadMove.z = pad.leftStick.y;
 
-      // L3 (button 10) toggles sprint while moving; LB (button 4) also sprints when hip-firing
-      if (justPressed(10)) {
+      if (pad.justPressed.ls) {
         this.gamepadSprintToggled = !this.gamepadSprintToggled;
         if (this.gamepadSprintToggled && this.isScopeToggled) {
           this.isScopeToggled = false;
@@ -4532,11 +4468,11 @@ export class FpsGameEngine {
         }
       }
       this.gamepadMove.sprint =
-        this.gamepadSprintToggled || (!this.weapon.isAds && isPressed(4));
-      this.gamepadMove.jump = isPressed(0); // A / Cross = Jump
+        this.gamepadSprintToggled || (!this.weapon.isAds && pad.buttons.lb);
+      this.gamepadMove.jump = pad.justPressed.a; // Edge-triggered Jump to prevent bunny-hopping
 
-      // 5. Left Trigger (LT / L2, button 6) & R3 (button 11) Scope / ADS + Magnification
-      const ltHeld = isPressed(6, 0.2);
+      // 5. Left Trigger (LT / L2) & R3 Scope / ADS + Magnification
+      const ltHeld = pad.buttons.lt;
       if (ltHeld !== this.isGamepadAdsDown) {
         this.isGamepadAdsDown = ltHeld;
         if (ltHeld) {
@@ -4546,8 +4482,7 @@ export class FpsGameEngine {
         this.emitHud();
       }
 
-      if (justPressed(11)) {
-        // R3: If holding LT, cycle zoom (2.0x/3.0x/4.0x); otherwise toggle scope
+      if (pad.justPressed.rs) {
         if (ltHeld) {
           this.weapon.cycleScopeZoom();
         } else {
@@ -4558,55 +4493,43 @@ export class FpsGameEngine {
       }
 
       if (this.weapon.isAds) {
-        if (justPressed(4) || justPressed(3)) {
+        if (pad.justPressed.lb || pad.justPressed.y) {
           this.weapon.cycleScopeZoom();
           this.emitHud();
-        } else if (justPressed(12)) {
+        } else if (pad.justPressed.dpadUp) {
           this.weapon.stepScopeZoom(1);
           this.emitHud();
-        } else if (justPressed(13)) {
+        } else if (pad.justPressed.dpadDown) {
           this.weapon.stepScopeZoom(-1);
           this.emitHud();
-        } else if (justPressed(1) && this.isScopeToggled) {
+        } else if (pad.justPressed.b && this.isScopeToggled) {
           this.isScopeToggled = false;
           this.syncScopeState();
           this.emitHud();
         }
       } else {
-        if (justPressed(3) || justPressed(1) || justPressed(12)) {
+        if (pad.justPressed.y || pad.justPressed.b) {
           this.weapon.startInspect();
         }
-        if (justPressed(13)) {
+        if (pad.justPressed.dpadDown) {
           this.toggleDebug();
         }
       }
 
-      // 6. X / Square (button 2) = Reload
-      if (justPressed(2)) {
+      // 6. X / Square = Reload
+      if (pad.justPressed.x) {
         this.weapon.startReload(this.audio);
       }
 
-      // 7. Right Trigger (RT / R2, button 7) or Right Bumper (RB / R1, button 5) = Fire
-      const rtHeld = isPressed(7, 0.22) || isPressed(5, 0.5);
-      if (rtHeld && !this.isGamepadFireDown) {
-        this.isGamepadFireDown = true;
-        this.handleShooting();
-      } else if (!rtHeld) {
-        this.isGamepadFireDown = false;
-      }
+      // 7. Right Trigger (RT) or Right Bumper (RB) = Fire
+      this.isGamepadFireDown = pad.buttons.rt || pad.buttons.rb;
 
-      // 8. Right Stick (axes[2], axes[3]) Analog Look + Precision Response Curve + Aim Assist
-      const rawRx = pad.axes[2] ?? 0;
-      const rawRy = pad.axes[3] ?? 0;
-      const rMag = Math.hypot(rawRx, rawRy);
-      const lookDeadzone = 0.11;
+      // 8. Right Stick Look + Precision Response Curve + Aim Assist
+      const rx = pad.rightStick.x;
+      const ry = pad.rightStick.y;
+      const rMag = pad.rightStick.magnitude;
 
-      if (rMag > lookDeadzone) {
-        const normR = Math.min(1, (rMag - lookDeadzone) / (1 - lookDeadzone));
-        const curvedR = Math.pow(normR, 1.55);
-        const rx = (rawRx / rMag) * curvedR;
-        const ry = (rawRy / rMag) * curvedR;
-
+      if (rMag > 0.001) {
         const fovRatio =
           Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5)) /
           Math.tan(THREE.MathUtils.degToRad(75 * 0.5));
@@ -4663,10 +4586,6 @@ export class FpsGameEngine {
         this.weapon.onMouseMove(rx * 16, ry * 16);
       }
     }
-
-    for (let i = 0; i < pad.buttons.length; i++) {
-      this.prevGamepadButtons[i] = isPressed(i);
-    }
   }
 
   private requestPointerLock(): void {
@@ -4687,6 +4606,7 @@ export class FpsGameEngine {
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
     window.addEventListener('blur', this.onWindowBlur);
+    window.addEventListener('focus', this.onWindowFocus);
     window.addEventListener('resize', this.onResize);
     window.addEventListener('contextmenu', this.onContextMenu);
     window.addEventListener('wheel', this.onWheel, { passive: false });
@@ -4777,6 +4697,10 @@ export class FpsGameEngine {
 
   private onPointerLockChange = (): void => {
     if (!document.pointerLockElement && this.state === 'PLAYING') {
+      if (this.isModalActive) return;
+      // Don't auto-pause when a gamepad is connected — gamepad players
+      // don't need pointer lock for camera look (they use the right stick).
+      if (this.gamepadConnected) return;
       this.state = 'PAUSED';
       this.keys = {};
       this.isMouseDown = false;
@@ -4798,7 +4722,7 @@ export class FpsGameEngine {
   };
 
   private onMouseDown = (e: MouseEvent): void => {
-    if (this.state !== 'PLAYING') return;
+    if (this.state !== 'PLAYING' || this.isModalActive) return;
     if (document.pointerLockElement !== this.renderer.domElement) {
       this.requestPointerLock();
     }
@@ -4869,6 +4793,7 @@ export class FpsGameEngine {
         this.fpsAccum = 0;
       }
 
+      this.pollGamepad(dt);
       this.update(dt);
       this.renderer.clear(true, true, true);
       this.renderer.render(this.scene, this.camera);
@@ -4890,8 +4815,6 @@ export class FpsGameEngine {
 
   private update(dt: number): void {
     if (!this.map || this.isGenerating) return;
-
-    this.pollGamepad(dt);
 
     const elapsed = this.clock.getElapsedTime();
 
@@ -5181,6 +5104,7 @@ export class FpsGameEngine {
       isMuted: this.audio.isMuted,
       gamepadConnected: this.gamepadConnected,
       gamepadName: this.gamepadName,
+      gamepadLayout: this.gamepadLayout,
       floatingDamages: projectedDamages,
       radarBlips,
     });
@@ -5194,6 +5118,7 @@ export class FpsGameEngine {
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
     window.removeEventListener('blur', this.onWindowBlur);
+    window.removeEventListener('focus', this.onWindowFocus);
     window.removeEventListener('resize', this.onResize);
     window.removeEventListener('contextmenu', this.onContextMenu);
     window.removeEventListener('wheel', this.onWheel);

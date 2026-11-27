@@ -21,6 +21,7 @@ import {
 import { FpsGameEngine, HudSnapshot } from './game/FpsEngine';
 import { QualityPreset } from './game/MapGenerator';
 import { STANDALONE_HTML_SOURCE } from './standaloneHtml';
+import { GamepadTelemetry } from './game/GamepadManager';
 
 const INITIAL_HUD: HudSnapshot = {
   state: 'START',
@@ -64,6 +65,7 @@ const INITIAL_HUD: HudSnapshot = {
   isMuted: false,
   gamepadConnected: false,
   gamepadName: null,
+  gamepadLayout: null,
   floatingDamages: [],
   radarBlips: [],
 };
@@ -78,6 +80,70 @@ export default function App() {
   const [showAtlasModal, setShowAtlasModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showMinimalReadouts, setShowMinimalReadouts] = useState(true);
+  const [telemetry, setTelemetry] = useState<GamepadTelemetry | null>(null);
+  const [rumbleFeedback, setRumbleFeedback] = useState<string | null>(null);
+
+  // Synchronize modal state with 3D engine to suppress gameplay input while in menus
+  useEffect(() => {
+    engineRef.current?.setModalActive(showSettingsModal || showAtlasModal);
+  }, [showSettingsModal, showAtlasModal]);
+
+  // Live RAF telemetry loop for controller diagnostics and modal button navigation
+  useEffect(() => {
+    let animId: number;
+    let prevB = false;
+    let prevBack = false;
+    let prevStart = false;
+
+    const pollLoop = () => {
+      if (engineRef.current) {
+        const telem = engineRef.current.getGamepadTelemetry();
+        if (showSettingsModal) {
+          setTelemetry(telem);
+        }
+
+        if (showSettingsModal || showAtlasModal) {
+          const isB = telem.buttons.b;
+          const isBack = telem.buttons.back;
+          const isStart = telem.buttons.start;
+
+          // B / Back closes active modal
+          if ((isB && !prevB) || (isBack && !prevBack)) {
+            setShowSettingsModal(false);
+            setShowAtlasModal(false);
+            if (hud.state === 'PAUSED' || hud.state === 'PLAYING') {
+              engineRef.current.resumeGame();
+            }
+          } else if (showSettingsModal && isStart && !prevStart) {
+            setShowSettingsModal(false);
+            if (hud.state === 'PAUSED' || hud.state === 'PLAYING') {
+              engineRef.current.resumeGame();
+            }
+          }
+
+          prevB = isB;
+          prevBack = isBack;
+          prevStart = isStart;
+        }
+      }
+      animId = requestAnimationFrame(pollLoop);
+    };
+
+    animId = requestAnimationFrame(pollLoop);
+    return () => cancelAnimationFrame(animId);
+  }, [showSettingsModal, showAtlasModal, hud.state]);
+
+  const handleTestRumble = async () => {
+    if (!engineRef.current) return;
+    setRumbleFeedback('Sending dual-rumble haptic pulse...');
+    const ok = await engineRef.current.testGamepadRumble();
+    if (ok) {
+      setRumbleFeedback('Haptic rumble verified successfully!');
+    } else {
+      setRumbleFeedback('Vibration not supported on this browser or hardware.');
+    }
+    setTimeout(() => setRumbleFeedback(null), 2500);
+  };
 
   // Initialize Three.js FPS Engine once inside isolated container
   useEffect(() => {
@@ -276,6 +342,68 @@ export default function App() {
       document.exitPointerLock();
     }
     setShowSettingsModal(true);
+  };
+
+  const renderControllerBadge = (size: 'compact' | 'standard' = 'standard') => {
+    const isConnected = hud.gamepadConnected;
+    const name = hud.gamepadName || 'Controller Connected';
+    const layout = hud.gamepadLayout
+      ? hud.gamepadLayout === 'standard'
+        ? 'Standard W3C'
+        : hud.gamepadLayout === 'linux-raw'
+        ? 'Linux Raw'
+        : 'Custom'
+      : null;
+
+    if (isConnected) {
+      return (
+        <button
+          onClick={() => {
+            if (document.pointerLockElement) document.exitPointerLock();
+            setShowSettingsModal(true);
+          }}
+          title="Controller connected. Click to open controller test and settings."
+          className={`group flex items-center gap-2 rounded-full border transition-all cursor-pointer select-none backdrop-blur-md ${
+            size === 'compact'
+              ? 'px-2.5 py-1 text-[11px] bg-emerald-950/80 hover:bg-emerald-900/90 border-emerald-500/50 text-emerald-300 shadow-[0_0_12px_rgba(16,185,129,0.25)]'
+              : 'px-3.5 py-1.5 text-xs bg-emerald-950/85 hover:bg-emerald-900 border-emerald-500/60 text-emerald-200 shadow-[0_0_18px_rgba(16,185,129,0.3)]'
+          }`}
+        >
+          <span className="relative flex h-2 w-2">
+            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+            <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500" />
+          </span>
+          <Gamepad2 className="w-3.5 h-3.5 text-emerald-400 group-hover:scale-110 transition-transform" />
+          <span className="font-semibold tracking-wide truncate max-w-[170px] sm:max-w-xs">{name}</span>
+          {layout && (
+            <span className="text-[10px] uppercase font-mono-tabular px-1.5 py-0.5 rounded bg-emerald-900/80 border border-emerald-600/40 text-emerald-300">
+              {layout}
+            </span>
+          )}
+        </button>
+      );
+    }
+
+    return (
+      <button
+        onClick={() => {
+          if (document.pointerLockElement) document.exitPointerLock();
+          setShowSettingsModal(true);
+        }}
+        title="No controller detected yet. Click to test or press any button on your controller to awaken it."
+        className={`group flex items-center gap-2 rounded-full border transition-all cursor-pointer select-none backdrop-blur-md ${
+          size === 'compact'
+            ? 'px-2.5 py-1 text-[11px] bg-slate-900/80 hover:bg-slate-800/90 border-slate-700/80 hover:border-amber-500/50 text-slate-300'
+            : 'px-3.5 py-1.5 text-xs bg-slate-900/90 hover:bg-slate-800 border-slate-700 hover:border-amber-500/50 text-slate-300'
+        }`}
+      >
+        <span className="relative flex h-2 w-2">
+          <span className="relative inline-flex rounded-full h-2 w-2 bg-amber-400 animate-pulse" />
+        </span>
+        <Gamepad2 className="w-3.5 h-3.5 text-amber-400/90 group-hover:scale-110 transition-transform" />
+        <span className="tracking-wide">No Controller · Press Any Button</span>
+      </button>
+    );
   };
 
   const hpPercent = Math.max(0, Math.min(100, (hud.hp / hud.maxHp) * 100));
@@ -510,8 +638,9 @@ export default function App() {
             </div>
           )}
 
-          {/* TOP-RIGHT: SINGLE UNBOXED SETTINGS TRIGGER BUTTON */}
-          <div className="fixed top-5 right-6 flex items-center gap-4 pointer-events-auto">
+          {/* TOP-RIGHT: SINGLE UNBOXED SETTINGS TRIGGER BUTTON & CONTROLLER BADGE */}
+          <div className="fixed top-5 right-6 flex items-center gap-3 pointer-events-auto">
+            {renderControllerBadge('compact')}
             <button
               onClick={handleOpenSettings}
               title="Open Game Settings"
@@ -615,64 +744,92 @@ export default function App() {
       )}
 
       {/* =====================================================================
-          START SCREEN OVERLAY ("Click to Play" + Settings Access)
+          START SCREEN OVERLAY (Box-Free Organic Flame Logo & Direct Background Blend)
       ===================================================================== */}
       {hud.state === 'START' && !hud.isGenerating && (
-        <div className="fixed inset-0 z-30 flex items-center justify-center bg-slate-950/70 p-4 overflow-y-auto">
-          <div className="w-full max-w-xl bg-slate-900/95 border border-slate-700/80 rounded-xl p-6 md:p-8 shadow-2xl my-auto">
-            <div className="flex items-start justify-between gap-4 mb-5">
-              <div>
-                <div className="text-xs font-mono-tabular font-semibold tracking-widest text-amber-400">
-                  PROCEDURAL OUTDOOR VALLEY · SEED #{hud.seed}
-                </div>
-                <h1 className="font-display text-3xl md:text-4xl font-bold text-slate-100 tracking-tight">
-                  MOSSY HOLLOW
-                </h1>
-              </div>
+        <div className="fixed inset-0 z-30 flex flex-col items-center justify-center p-6 bg-gradient-to-b from-transparent via-slate-950/40 to-slate-950/80 backdrop-blur-[2px]">
+          {/* ANIMATED FLAME LOGO EMBLEM (NO BOUNDING BOX) */}
+          <div className="relative flex flex-col items-center text-center max-w-lg mx-auto">
+            <div className="relative w-28 h-28 mb-3 flex items-center justify-center">
+              {/* Radial flame ambient glow */}
+              <div className="absolute inset-0 rounded-full bg-gradient-to-t from-amber-600/40 via-orange-500/30 to-transparent blur-2xl animate-pulse" />
+
+              <svg
+                viewBox="0 0 100 120"
+                className="w-full h-full drop-shadow-[0_0_25px_rgba(245,158,11,0.85)]"
+                fill="none"
+              >
+                <defs>
+                  <linearGradient id="flameCoreGrad" x1="50%" y1="100%" x2="50%" y2="0%">
+                    <stop offset="0%" stopColor="#b91c1c" />
+                    <stop offset="35%" stopColor="#ea580c" />
+                    <stop offset="70%" stopColor="#f59e0b" />
+                    <stop offset="100%" stopColor="#fef08a" />
+                  </linearGradient>
+                  <linearGradient id="flameInnerGrad" x1="50%" y1="100%" x2="50%" y2="0%">
+                    <stop offset="0%" stopColor="#f97316" />
+                    <stop offset="50%" stopColor="#fde047" />
+                    <stop offset="100%" stopColor="#ffffff" />
+                  </linearGradient>
+                </defs>
+
+                {/* Outer Ascending Flame Crest */}
+                <path
+                  d="M50 5 C55 30 78 40 82 65 C86 85 70 110 50 115 C30 110 14 85 18 65 C22 40 45 30 50 5 Z"
+                  fill="url(#flameCoreGrad)"
+                  className="animate-[pulse_2s_ease-in-out_infinite]"
+                />
+
+                {/* Inner White-Hot Flame Core & Tactical Diamond */}
+                <path
+                  d="M50 35 C53 50 68 60 68 75 C68 90 58 102 50 105 C42 102 32 90 32 75 C32 60 47 50 50 35 Z"
+                  fill="url(#flameInnerGrad)"
+                  opacity="0.9"
+                />
+
+                {/* Center Tactical Cross-Reticle Cutout */}
+                <circle cx="50" cy="72" r="7" stroke="#0f172a" strokeWidth="2.5" fill="none" />
+                <line x1="50" y1="60" x2="50" y2="67" stroke="#0f172a" strokeWidth="2.5" strokeLinecap="round" />
+                <line x1="50" y1="77" x2="50" y2="84" stroke="#0f172a" strokeWidth="2.5" strokeLinecap="round" />
+                <line x1="38" y1="72" x2="45" y2="72" stroke="#0f172a" strokeWidth="2.5" strokeLinecap="round" />
+                <line x1="55" y1="72" x2="62" y2="72" stroke="#0f172a" strokeWidth="2.5" strokeLinecap="round" />
+              </svg>
+            </div>
+
+            <div className="text-[11px] font-mono-tabular font-bold tracking-[0.35em] text-amber-400/90 uppercase mb-1 drop-shadow-[0_2px_4px_rgba(0,0,0,0.9)]">
+              SEED #{hud.seed} · TACTICAL ARENA
+            </div>
+
+            <h1 className="font-display text-4xl md:text-5xl font-black text-transparent bg-clip-text bg-gradient-to-t from-amber-400 via-orange-300 to-slate-100 tracking-wider uppercase drop-shadow-[0_4px_16px_rgba(0,0,0,0.95)]">
+              MOSSY HOLLOW
+            </h1>
+
+            <p className="text-xs md:text-sm text-slate-300/90 max-w-md mx-auto leading-relaxed mt-3 mb-5 drop-shadow-[0_2px_6px_rgba(0,0,0,0.9)]">
+              Deploy onto <span className="text-amber-400 font-semibold">The Knoll</span>. Defend the watchtower, twin bridges, and lake dock against advancing combat bot waves.
+            </p>
+
+            {/* PERSISTENT CONTROLLER STATUS BADGE */}
+            <div className="mb-5 flex justify-center">
+              {renderControllerBadge('standard')}
+            </div>
+
+            {/* ACTION BUTTONS (CLEAN, NO ENCLOSING BOX) */}
+            <div className="flex flex-col sm:flex-row items-center gap-3 w-full max-w-sm">
+              <button
+                onClick={() => engineRef.current?.startGame()}
+                className="w-full py-3.5 px-7 bg-gradient-to-r from-amber-500 to-amber-400 hover:from-amber-400 hover:to-amber-300 text-slate-950 font-black text-sm tracking-widest uppercase rounded-lg shadow-[0_0_25px_rgba(245,158,11,0.4)] hover:shadow-[0_0_35px_rgba(245,158,11,0.65)] transition-all flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Play className="w-4 h-4 fill-current" />
+                {hud.gamepadConnected ? 'Deploy (A / Start)' : 'Deploy Mission'}
+              </button>
 
               <button
                 onClick={() => setShowSettingsModal(true)}
-                className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+                className="py-3.5 px-4 bg-slate-900/80 hover:bg-slate-800 text-slate-200 border border-slate-700/70 hover:border-amber-400/60 rounded-lg text-xs font-semibold tracking-wider transition-all flex items-center justify-center gap-1.5 cursor-pointer backdrop-blur-md"
               >
                 <Settings className="w-4 h-4 text-amber-400" />
                 Settings
               </button>
-            </div>
-
-            <p className="text-sm text-slate-300 leading-relaxed mb-6">
-              Deploy onto <span className="text-amber-400 font-semibold">The Knoll</span> ruined
-              outpost at the heart of a 240×240m temperate valley. Defend the central watchtower,
-              twin river bridges, southeast lake dock, and stone huts against waves of A*
-              pathfinding combat bots.
-            </p>
-
-            <div className="flex flex-col gap-2.5">
-              <button
-                onClick={() => engineRef.current?.startGame()}
-                className="w-full py-3.5 px-6 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-base rounded-lg shadow-lg transition-colors flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <Play className="w-5 h-5 fill-current" />
-                {hud.gamepadConnected
-                  ? 'Press A / Start or Click to Play'
-                  : 'Click to Play in Mossy Hollow'}
-              </button>
-
-              <div className="grid grid-cols-2 gap-2 pt-1">
-                <button
-                  onClick={() => setShowSettingsModal(true)}
-                  className="py-2.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-lg text-xs font-semibold transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <Settings className="w-4 h-4 text-amber-400" />
-                  Game Settings & Controls
-                </button>
-                <button
-                  onClick={() => setShowAtlasModal(true)}
-                  className="py-2.5 px-3 bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 rounded-lg text-xs font-semibold transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <MapIcon className="w-4 h-4" />
-                  2D Map Atlas
-                </button>
-              </div>
             </div>
           </div>
         </div>
@@ -693,9 +850,13 @@ export default function App() {
             <h2 className="font-display text-2xl font-bold text-slate-100 mb-2">
               GAME PAUSED
             </h2>
-            <p className="text-xs text-slate-400 mb-5">
+            <p className="text-xs text-slate-400 mb-4">
               Resume combat or open Settings to configure graphics, audio, world seed, and controls.
             </p>
+
+            <div className="mb-5 flex justify-center">
+              {renderControllerBadge('standard')}
+            </div>
 
             <div className="flex flex-col gap-2.5">
               <button
@@ -750,7 +911,7 @@ export default function App() {
                 className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
               >
                 <X className="w-4 h-4" />
-                Close
+                Close (Esc / B)
               </button>
             </div>
 
@@ -833,47 +994,221 @@ export default function App() {
               </div>
             </div>
 
-            {/* Controls & Controller Bindings Reference */}
-            <div className="bg-slate-950/90 border border-slate-800 rounded-lg p-4 mb-5">
-              <div className="flex items-center justify-between mb-2.5">
-                <span className="text-xs font-semibold text-slate-300 tracking-wider uppercase">
-                  Controls & Gamepad Bindings
-                </span>
-                <span
-                  className={`flex items-center gap-1.5 text-[11px] font-mono-tabular px-2 py-0.5 rounded border ${
-                    hud.gamepadConnected
-                      ? 'bg-emerald-950/80 border-emerald-500/50 text-emerald-300'
-                      : 'bg-slate-900 border-slate-700 text-slate-400'
-                  }`}
-                >
-                  <Gamepad2 className="w-3.5 h-3.5" />
-                  {hud.gamepadConnected ? hud.gamepadName || 'Controller Connected' : 'Controller Ready'}
-                </span>
+            {/* Controller Hardware Diagnostics & Live Input Test Section */}
+            <div className="bg-slate-950/95 border border-slate-800 rounded-xl p-4 mb-5 shadow-inner">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800/80 pb-3 mb-4">
+                <div className="flex items-center gap-2">
+                  <Gamepad2 className="w-4 h-4 text-amber-400" />
+                  <span className="text-xs font-bold tracking-wider text-slate-200 uppercase">
+                    Controller Input Test & Diagnostics
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  {renderControllerBadge('compact')}
+                  {telemetry?.connected && (
+                    <button
+                      onClick={handleTestRumble}
+                      title="Test Dual-Rumble Haptic Vibration"
+                      className="px-2.5 py-1 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/50 hover:border-amber-400 text-amber-300 rounded-full text-[11px] font-semibold flex items-center gap-1 transition-colors cursor-pointer"
+                    >
+                      <Zap className="w-3 h-3 text-amber-400" />
+                      Test Rumble
+                    </button>
+                  )}
+                </div>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1.5 text-xs">
-                <div className="flex justify-between">
-                  <span className="text-slate-400">Move / Sprint / Jump</span>
-                  <span className="font-mono-tabular font-semibold text-amber-400">
-                    WASD · Shift · Space / LS · L3 · A
-                  </span>
+
+              {rumbleFeedback && (
+                <div className="text-[11px] font-mono-tabular text-amber-300 bg-amber-950/40 border border-amber-500/30 rounded px-2.5 py-1 mb-3 text-center">
+                  {rumbleFeedback}
                 </div>
-                <div className="flex justify-between">
-                  <span className="text-slate-400">Fire / Scope / Zoom</span>
-                  <span className="font-mono-tabular font-semibold text-amber-400">
-                    LMB · RMB · V / RT · LT · LB
-                  </span>
+              )}
+
+              {!telemetry?.connected && (
+                <div className="bg-slate-900/60 border border-dashed border-slate-700/80 rounded-lg p-3 text-center mb-4">
+                  <p className="text-xs text-slate-300 mb-1">
+                    🎮 <span className="font-semibold text-amber-400">No active gamepad detected</span>
+                  </p>
+                  <p className="text-[11px] text-slate-400">
+                    Browsers require pressing any physical button on your controller (USB or Bluetooth) to initialize gamepad detection.
+                  </p>
                 </div>
-                <div className="flex justify-between">
-                  <span className="text-slate-400">Reload / Inspect</span>
-                  <span className="font-mono-tabular font-semibold text-sky-400">
-                    R · F / X · Y
-                  </span>
+              )}
+
+              {/* Live Stick & Trigger Visualizers */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
+                {/* Left & Right Analog Sticks */}
+                <div className="bg-slate-900/80 border border-slate-800 rounded-lg p-3">
+                  <div className="text-[10px] font-mono-tabular font-bold text-slate-400 uppercase tracking-widest mb-2.5">
+                    Analog Sticks (Deadzones & Direction)
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    {/* Left Stick Visualizer */}
+                    <div className="flex flex-col items-center">
+                      <div className="relative w-20 h-20 rounded-full bg-slate-950 border border-slate-700/80 overflow-hidden flex items-center justify-center shadow-inner">
+                        <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                          <div className="w-full h-[1px] bg-slate-800" />
+                          <div className="h-full w-[1px] bg-slate-800 absolute" />
+                          <div className="w-10 h-10 rounded-full border border-dashed border-slate-800" />
+                        </div>
+                        <div
+                          className="absolute w-4 h-4 rounded-full bg-sky-400 border border-white shadow-[0_0_8px_rgba(56,189,248,0.8)] transition-all duration-75"
+                          style={{
+                            left: `${50 + ((telemetry?.leftStick.x ?? 0) * 38)}%`,
+                            top: `${50 + ((telemetry?.leftStick.y ?? 0) * 38)}%`,
+                            transform: 'translate(-50%, -50%)',
+                          }}
+                        />
+                      </div>
+                      <span className="text-[11px] font-semibold text-slate-200 mt-1.5">
+                        LS (Movement)
+                      </span>
+                      <span className="text-[10px] font-mono-tabular text-sky-400">
+                        X: {(telemetry?.leftStick.x ?? 0).toFixed(2)} Y: {(telemetry?.leftStick.y ?? 0).toFixed(2)}
+                      </span>
+                    </div>
+
+                    {/* Right Stick Visualizer */}
+                    <div className="flex flex-col items-center">
+                      <div className="relative w-20 h-20 rounded-full bg-slate-950 border border-slate-700/80 overflow-hidden flex items-center justify-center shadow-inner">
+                        <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                          <div className="w-full h-[1px] bg-slate-800" />
+                          <div className="h-full w-[1px] bg-slate-800 absolute" />
+                          <div className="w-10 h-10 rounded-full border border-dashed border-slate-800" />
+                        </div>
+                        <div
+                          className="absolute w-4 h-4 rounded-full bg-amber-400 border border-white shadow-[0_0_8px_rgba(245,158,11,0.8)] transition-all duration-75"
+                          style={{
+                            left: `${50 + ((telemetry?.rightStick.x ?? 0) * 38)}%`,
+                            top: `${50 + ((telemetry?.rightStick.y ?? 0) * 38)}%`,
+                            transform: 'translate(-50%, -50%)',
+                          }}
+                        />
+                      </div>
+                      <span className="text-[11px] font-semibold text-slate-200 mt-1.5">
+                        RS (Look & Aim)
+                      </span>
+                      <span className="text-[10px] font-mono-tabular text-amber-400">
+                        X: {(telemetry?.rightStick.x ?? 0).toFixed(2)} Y: {(telemetry?.rightStick.y ?? 0).toFixed(2)}
+                      </span>
+                    </div>
+                  </div>
                 </div>
-                <div className="flex justify-between">
-                  <span className="text-slate-400">Debug / New Seed</span>
-                  <span className="font-mono-tabular font-semibold text-emerald-400">
-                    F3 · F4 / Select · D-Right
-                  </span>
+
+                {/* Left & Right Analog Triggers */}
+                <div className="bg-slate-900/80 border border-slate-800 rounded-lg p-3 flex flex-col justify-between">
+                  <div>
+                    <div className="text-[10px] font-mono-tabular font-bold text-slate-400 uppercase tracking-widest mb-3">
+                      Analog Triggers (Normalized 0–100%)
+                    </div>
+                    {/* LT Gauge */}
+                    <div className="mb-3">
+                      <div className="flex justify-between text-[11px] font-semibold text-slate-300 mb-1">
+                        <span>LT / L2 (Scope / ADS)</span>
+                        <span className="font-mono-tabular text-sky-400">
+                          {Math.round((telemetry?.leftTrigger ?? 0) * 100)}%
+                        </span>
+                      </div>
+                      <div className="w-full h-2.5 bg-slate-950 rounded-full overflow-hidden border border-slate-800">
+                        <div
+                          className="h-full bg-gradient-to-r from-sky-500 to-sky-300 transition-all duration-75"
+                          style={{ width: `${Math.round((telemetry?.leftTrigger ?? 0) * 100)}%` }}
+                        />
+                      </div>
+                    </div>
+
+                    {/* RT Gauge */}
+                    <div>
+                      <div className="flex justify-between text-[11px] font-semibold text-slate-300 mb-1">
+                        <span>RT / R2 (Fire Weapon)</span>
+                        <span className="font-mono-tabular text-amber-400">
+                          {Math.round((telemetry?.rightTrigger ?? 0) * 100)}%
+                        </span>
+                      </div>
+                      <div className="w-full h-2.5 bg-slate-950 rounded-full overflow-hidden border border-slate-800">
+                        <div
+                          className="h-full bg-gradient-to-r from-amber-500 to-amber-300 transition-all duration-75"
+                          style={{ width: `${Math.round((telemetry?.rightTrigger ?? 0) * 100)}%` }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="text-[10px] text-slate-400 mt-2 font-mono-tabular">
+                    Trigger calibration: Auto-calibrated between [-1, 1] and [0, 1] range.
+                  </div>
+                </div>
+              </div>
+
+              {/* Interactive Button Press Matrix */}
+              <div className="bg-slate-900/80 border border-slate-800 rounded-lg p-3">
+                <div className="text-[10px] font-mono-tabular font-bold text-slate-400 uppercase tracking-widest mb-2.5">
+                  Physical Button Input Test (Press to Highlight)
+                </div>
+                <div className="grid grid-cols-4 sm:grid-cols-8 gap-1.5 text-center font-mono-tabular text-[11px]">
+                  {[
+                    { key: 'a', label: 'A', sub: 'Jump' },
+                    { key: 'b', label: 'B', sub: 'Inspect' },
+                    { key: 'x', label: 'X', sub: 'Reload' },
+                    { key: 'y', label: 'Y', sub: 'Zoom' },
+                    { key: 'lb', label: 'LB', sub: 'Sprint' },
+                    { key: 'rb', label: 'RB', sub: 'Fire' },
+                    { key: 'lt', label: 'LT', sub: 'ADS' },
+                    { key: 'rt', label: 'RT', sub: 'Fire' },
+                    { key: 'ls', label: 'L3', sub: 'Sprint' },
+                    { key: 'rs', label: 'R3', sub: 'Zoom' },
+                    { key: 'back', label: 'Back', sub: 'Debug' },
+                    { key: 'start', label: 'Start', sub: 'Pause' },
+                    { key: 'dpadUp', label: 'D-Up', sub: 'Zoom+' },
+                    { key: 'dpadDown', label: 'D-Dn', sub: 'Zoom-' },
+                    { key: 'dpadLeft', label: 'D-Lf', sub: 'Mute' },
+                    { key: 'dpadRight', label: 'D-Rt', sub: 'Seed' },
+                  ].map((btn) => {
+                    const isPressed = Boolean(telemetry?.buttons[btn.key as keyof typeof telemetry.buttons]);
+                    return (
+                      <div
+                        key={btn.key}
+                        className={`py-1.5 px-1 rounded border transition-all duration-75 flex flex-col items-center justify-center ${
+                          isPressed
+                            ? 'bg-amber-400 text-slate-950 border-amber-300 font-bold shadow-[0_0_12px_rgba(245,158,11,0.6)] scale-105'
+                            : 'bg-slate-950/70 border-slate-800 text-slate-400'
+                        }`}
+                      >
+                        <span className="font-bold">{btn.label}</span>
+                        <span className="text-[9px] opacity-75">{btn.sub}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Controls & Bindings Reference Table */}
+              <div className="mt-3 pt-3 border-t border-slate-800/80">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1.5 text-xs">
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Move / Sprint / Jump</span>
+                    <span className="font-mono-tabular font-semibold text-amber-400">
+                      WASD · Shift · Space / LS · L3 · A
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Fire / Scope / Zoom</span>
+                    <span className="font-mono-tabular font-semibold text-amber-400">
+                      LMB · RMB · V / RT · LT · LB
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Reload / Inspect</span>
+                    <span className="font-mono-tabular font-semibold text-sky-400">
+                      R · F / X · Y
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Debug / New Seed</span>
+                    <span className="font-mono-tabular font-semibold text-emerald-400">
+                      F3 · F4 / Select · D-Right
+                    </span>
+                  </div>
                 </div>
               </div>
             </div>
@@ -951,7 +1286,13 @@ export default function App() {
                 className="py-2.5 px-6 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs rounded-lg flex items-center gap-1.5 cursor-pointer"
               >
                 <Play className="w-4 h-4 fill-current" />
-                {hud.state === 'START' ? 'Done' : 'Resume Game'}
+                {hud.state === 'START'
+                  ? hud.gamepadConnected
+                    ? 'Done (A / Start)'
+                    : 'Done'
+                  : hud.gamepadConnected
+                  ? 'Resume Game (A / Start)'
+                  : 'Resume Game'}
               </button>
             </div>
           </div>
@@ -970,9 +1311,13 @@ export default function App() {
             <h2 className="font-display text-3xl font-bold text-slate-100 mb-2">
               GAME OVER
             </h2>
-            <p className="text-xs text-slate-400 mb-5">
+            <p className="text-xs text-slate-400 mb-4">
               Your armor integrity dropped to zero during Wave {hud.wave} in {hud.currentBiome}.
             </p>
+
+            <div className="mb-5 flex justify-center">
+              {renderControllerBadge('standard')}
+            </div>
 
             <div className="grid grid-cols-2 gap-3 bg-slate-950 border border-slate-800 rounded-lg p-4 mb-6 font-mono-tabular">
               <div className="flex items-center gap-3">
@@ -1043,7 +1388,7 @@ export default function App() {
                 className="px-3 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-md text-xs font-semibold flex items-center gap-1 cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" />
-                Close Atlas
+                Close Atlas (Esc / B)
               </button>
             </div>
             <iframe
