@@ -2942,16 +2942,28 @@ export class FpsGameEngine {
 
     // Track model/texture loading for the loading screen (all three.js loaders
     // report to the default manager).
+    const emitLoadingUpdate = (): void => {
+      if (!this.loadingDone && !this.isDisposed && this.weapon && this.pickupManager) {
+        this.emitHud();
+      }
+    };
     THREE.DefaultLoadingManager.onStart = (_url, loaded, total) => {
       this.assetsLoaded = loaded;
       this.assetsTotal = total;
+      emitLoadingUpdate();
     };
     THREE.DefaultLoadingManager.onProgress = (_url, loaded, total) => {
       this.assetsLoaded = loaded;
       this.assetsTotal = total;
+      emitLoadingUpdate();
     };
     THREE.DefaultLoadingManager.onLoad = () => {
       this.assetsLoaded = this.assetsTotal;
+      emitLoadingUpdate();
+    };
+    THREE.DefaultLoadingManager.onError = (url) => {
+      console.warn('Asset failed to load:', url);
+      emitLoadingUpdate();
     };
     this.loadStartTime = performance.now();
 
@@ -4593,6 +4605,13 @@ export class FpsGameEngine {
       this.weapon.group.visible = false;
       this.map.update(dt, elapsed, 0, 0);
       this.audio.updateAmbience(dt, ox, 22, oz, this.titleOrbitAngle, this.map, false);
+      if (!this.loadingDone) {
+        this.hudAccum += dt;
+        if (this.hudAccum >= 1 / 15) {
+          this.hudAccum = 0;
+          this.emitHud();
+        }
+      }
       return;
     }
 
