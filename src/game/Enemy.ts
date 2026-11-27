@@ -887,7 +887,7 @@ export class Enemy {
     playerPos: THREE.Vector3,
     map: MossyHollowMap,
     otherEnemies: Enemy[],
-    onAttackPlayer: (damage: number, enemyPos: THREE.Vector3) => void,
+    onAttackPlayer: (damage: number, enemyPos: THREE.Vector3, role?: EnemyRole) => void,
     onShotFired?: (from: THREE.Vector3, to: THREE.Vector3, hit: boolean) => void
   ): void {
     this.time += dt;
@@ -1407,7 +1407,7 @@ export class Enemy {
     dt: number,
     dist: number,
     playerPos: THREE.Vector3,
-    onAttackPlayer: (damage: number, enemyPos: THREE.Vector3) => void,
+    onAttackPlayer: (damage: number, enemyPos: THREE.Vector3, role?: EnemyRole) => void,
     onShotFired?: (from: THREE.Vector3, to: THREE.Vector3, hit: boolean) => void
   ): void {
     const prof = ROLE_PROFILES[this.role];
@@ -1458,7 +1458,7 @@ export class Enemy {
     dist: number,
     playerPos: THREE.Vector3,
     damage: number,
-    onAttackPlayer: (damage: number, enemyPos: THREE.Vector3) => void,
+    onAttackPlayer: (damage: number, enemyPos: THREE.Vector3, role?: EnemyRole) => void,
     onShotFired?: (from: THREE.Vector3, to: THREE.Vector3, hit: boolean) => void
   ): void {
     this.mag--;
@@ -1496,7 +1496,7 @@ export class Enemy {
       to.copy(from).addScaledVector(_vE, Math.max(30, dist + 20));
     }
 
-    if (hit) onAttackPlayer(damage, this.group.position);
+    if (hit) onAttackPlayer(damage, this.group.position, this.role);
     onShotFired?.(from, to, hit);
   }
 

@@ -34,23 +34,36 @@ export interface RadarBlip {
   type: 'enemy' | 'health' | 'ammo';
 }
 
+export interface KillFeedEntry {
+  id: number;
+  headshot: boolean;
+  points: number;
+  /** Seconds since the kill */
+  age: number;
+}
+
 export interface HudSnapshot {
   state: GameState;
-  isGenerating: boolean;
-  generationProgress: number;
-  seed: number;
+  /** True until the map is generated AND the models/textures have loaded */
+  isLoading: boolean;
+  /** 0..1 overall loading progress */
+  loadProgress: number;
+  loadDetail: string;
   quality: QualityPreset;
-  debugMode: boolean;
   fps: number;
   playerX: number;
   playerY: number;
   playerZ: number;
   playerYaw: number;
-  playerSlope: number;
-  currentBiome: string;
   inWater: boolean;
-  heightmapDataUrl: string;
+  isSprinting: boolean;
   minimapSplatCanvas: HTMLCanvasElement | null;
+  deaths: number;
+  /** Seconds of spawn protection left (0 = none) */
+  spawnProtection: number;
+  killFeed: KillFeedEntry[];
+  /** Role of the enemy that landed the last hit on the player */
+  lastAttackerRole: string | null;
   hp: number;
   maxHp: number;
   magAmmo: number;
@@ -76,7 +89,6 @@ export interface HudSnapshot {
   isMuted: boolean;
   gamepadConnected: boolean;
   gamepadName: string | null;
-  gamepadLayout: GamepadLayout | null;
   floatingDamages: FloatingDamage[];
   radarBlips: RadarBlip[];
 }
@@ -137,6 +149,17 @@ export class AudioManager {
   private waterAmbGain: GainNode | null = null;
 
   public isMuted = false;
+  private masterLevel = 0.65;
+  private ambienceLevel = 1;
+
+  /** Settings: master volume (0..1) and ambience volume (0..1). */
+  public setVolumes(master: number, ambience: number): void {
+    this.masterLevel = 0.65 * Math.max(0, Math.min(1, master));
+    this.ambienceLevel = Math.max(0, Math.min(1, ambience));
+    if (this.ctx && this.masterGain) {
+      this.masterGain.gain.setTargetAtTime(this.isMuted ? 0 : this.masterLevel, this.ctx.currentTime, 0.05);
+    }
+  }
 
   /** Stop the ambience loops and close the audio context (engine teardown / hot reload). */
   public dispose(): void {
@@ -214,7 +237,7 @@ export class AudioManager {
       this.ctx = new AudioCtx();
 
       this.masterGain = this.ctx.createGain();
-      this.masterGain.gain.value = this.isMuted ? 0 : 0.65;
+      this.masterGain.gain.value = this.isMuted ? 0 : this.masterLevel;
       this.masterGain.connect(this.ctx.destination);
 
       this.dryBus = this.ctx.createGain();
@@ -395,7 +418,7 @@ export class AudioManager {
 
     // 1. Forest Ambience Loop (soundreality-forest-sound-576537_ee33c47b.mp3)
     if (this.forestSource && this.forestGain) {
-      this.forestGain.gain.setTargetAtTime(0.45, now, 0.3);
+      this.forestGain.gain.setTargetAtTime(0.45 * this.ambienceLevel, now, 0.3);
       this.windGain?.gain.setTargetAtTime(0.03, now, 0.3);
     } else if (this.windGain) {
       const altFactor = Math.max(0.08, Math.min(0.24, 0.09 + (playerY / 14) * 0.14));
@@ -423,7 +446,7 @@ export class AudioManager {
 
     // Smooth proximity attenuation (audible up to 80m, loud & immersive by the river/bridge/lake)
     const proximity = Math.pow(Math.max(0, 1 - waterDist3D / 80), 1.45);
-    const targetWaterVol = Math.min(0.78, 0.1 + proximity * 0.68);
+    const targetWaterVol = Math.min(0.78, 0.1 + proximity * 0.68) * this.ambienceLevel;
 
     if (this.waterSampleSource && this.waterSampleGain) {
       this.waterSampleGain.gain.setTargetAtTime(targetWaterVol, now, 0.2);
@@ -436,7 +459,7 @@ export class AudioManager {
   public toggleMute(): boolean {
     this.isMuted = !this.isMuted;
     if (this.masterGain && this.ctx) {
-      this.masterGain.gain.setValueAtTime(this.isMuted ? 0 : 0.65, this.ctx.currentTime);
+      this.masterGain.gain.setValueAtTime(this.isMuted ? 0 : this.masterLevel, this.ctx.currentTime);
     }
     return this.isMuted;
   }
@@ -834,14 +857,21 @@ export class Player {
     this.peakAirFeetY = groundY;
   }
 
+  /** Settings: look sensitivity, extra multiplier while aiming, inverted Y, 1x FOV */
+  public sensitivityMul = 1;
+  public adsSensitivityMul = 1;
+  public invertY = false;
+  public baseFov = 75;
+
   public onMouseMove(movementX: number, movementY: number, adsBlend = 0, worldFov = 75): void {
     const fovRatio =
       Math.tan(THREE.MathUtils.degToRad(worldFov * 0.5)) /
-      Math.tan(THREE.MathUtils.degToRad(75 * 0.5));
+      Math.tan(THREE.MathUtils.degToRad(this.baseFov * 0.5));
     const scopedMult = THREE.MathUtils.lerp(1.0, Math.max(0.24, fovRatio * 1.08), adsBlend);
-    const sensitivity = 0.0021 * scopedMult;
+    const userMult = this.sensitivityMul * THREE.MathUtils.lerp(1, this.adsSensitivityMul, adsBlend);
+    const sensitivity = 0.0021 * scopedMult * userMult;
     this.yaw -= movementX * sensitivity;
-    this.pitch -= movementY * sensitivity;
+    this.pitch -= movementY * sensitivity * (this.invertY ? -1 : 1);
     const maxPitch = Math.PI / 2 - 0.08;
     this.pitch = THREE.MathUtils.clamp(this.pitch, -maxPitch, maxPitch);
   }
@@ -864,7 +894,7 @@ export class Player {
   ): void {
     const fovRatio =
       Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5)) /
-      Math.tan(THREE.MathUtils.degToRad(75 * 0.5));
+      Math.tan(THREE.MathUtils.degToRad(this.baseFov * 0.5));
     const lookSpeed = 1.85 * THREE.MathUtils.lerp(1.0, Math.max(0.25, fovRatio * 1.1), adsBlend);
     if (keys['ArrowLeft']) this.yaw += lookSpeed * dt;
     if (keys['ArrowRight']) this.yaw -= lookSpeed * dt;
@@ -2307,6 +2337,83 @@ export class FpsGameEngine {
   private skyEnvTarget: THREE.WebGLRenderTarget | null = null;
   /** Once the player picks a preset, the engine never changes it on its own. */
   private userPickedQuality = false;
+  private assetsLoaded = 0;
+  private assetsTotal = 0;
+  private loadStartTime = 0;
+  private loadingDone = false;
+  public deaths = 0;
+  private spawnProtection = 0;
+  private killFeed: { id: number; headshot: boolean; points: number; time: number }[] = [];
+  private nextKillId = 1;
+  private lastAttackerRole: string | null = null;
+  /** Field of view at 1x (no scope), from settings */
+  private baseFov = 75;
+
+  /** Loading screen stays until the map exists and assets loaded (25 s cap for slow networks). */
+  private isLoadingScreen(): boolean {
+    if (this.loadingDone) return false;
+    const assetsReady = this.assetsTotal === 0 || this.assetsLoaded >= this.assetsTotal;
+    const timedOut = performance.now() - this.loadStartTime > 25000;
+    if (!this.isGenerating && this.map && (assetsReady || timedOut)) {
+      this.loadingDone = true;
+      return false;
+    }
+    return true;
+  }
+
+  /** Player-facing settings (sensitivity, FOV, audio, quality). */
+  public applySettings(s: {
+    sensitivity: number;
+    adsSensitivity: number;
+    invertY: boolean;
+    fov: number;
+    masterVolume: number;
+    ambienceVolume: number;
+    quality: QualityPreset | 'AUTO';
+  }): void {
+    this.player.sensitivityMul = s.sensitivity;
+    this.player.adsSensitivityMul = s.adsSensitivity;
+    this.player.invertY = s.invertY;
+    this.baseFov = THREE.MathUtils.clamp(s.fov, 60, 105);
+    this.player.baseFov = this.baseFov;
+    this.audio.setVolumes(s.masterVolume, s.ambienceVolume);
+    if (s.quality === 'AUTO') {
+      this.userPickedQuality = false;
+    } else if (s.quality !== this.quality || !this.userPickedQuality) {
+      this.setQuality(s.quality);
+    }
+    this.emitHud();
+  }
+
+  /** Back on your feet at the spawn point, same wave, 3 s of spawn protection. */
+  public respawnPlayer(): void {
+    if (this.state !== 'GAMEOVER') return;
+    this.audio.init();
+    this.player.reset(this.map);
+    this.weapon.reset();
+    this.isRmbDown = false;
+    this.isScopeToggled = false;
+    this.damageFlash = 0;
+    this.lastAttackerPos = null;
+    this.spawnProtection = 3;
+    this.state = 'PLAYING';
+    this.clock.getDelta();
+    if (this.lastInputDevice !== 'gamepad') this.requestPointerLock();
+    this.emitHud();
+  }
+
+  /** Abandon the match and return to the title screen. */
+  public quitToMenu(): void {
+    for (const e of this.enemies) e.dispose(this.scene);
+    this.enemies = [];
+    Enemy.resetSquad();
+    this.state = 'START';
+    this.keys = {};
+    this.isMouseDown = false;
+    this.clearScopeInput();
+    if (document.pointerLockElement) document.exitPointerLock();
+    this.emitHud();
+  }
   private slowFrameTime = 0;
   private shadowFrame = 0;
   private frameId = 0;
@@ -2336,6 +2443,21 @@ export class FpsGameEngine {
     } else if (/Intel|UHD|Iris|Mali|Adreno|PowerVR|Radeon\(TM\) Graphics|Vega \d+ Graphics/i.test(gpuName)) {
       this.quality = 'MEDIUM';
     }
+
+    // Track model/texture loading for the loading screen (all three.js loaders
+    // report to the default manager).
+    THREE.DefaultLoadingManager.onStart = (_url, loaded, total) => {
+      this.assetsLoaded = loaded;
+      this.assetsTotal = total;
+    };
+    THREE.DefaultLoadingManager.onProgress = (_url, loaded, total) => {
+      this.assetsLoaded = loaded;
+      this.assetsTotal = total;
+    };
+    THREE.DefaultLoadingManager.onLoad = () => {
+      this.assetsLoaded = this.assetsTotal;
+    };
+    this.loadStartTime = performance.now();
 
     // 2. Renderer setup
     this.renderer = new THREE.WebGLRenderer({
@@ -2587,8 +2709,6 @@ export class FpsGameEngine {
       } finally {
         this.generationProgress = 100;
         this.isGenerating = false;
-        this.waveBannerText = `MOSSY HOLLOW GENERATED (SEED ${this.seed})`;
-        this.waveBannerTimer = 2.5;
         this.emitHud();
       }
     }, 40);
@@ -3191,7 +3311,10 @@ export class FpsGameEngine {
         if (killed) {
           this.kills++;
           if (isHeadshot) this.headshots++;
-          this.score += isHeadshot ? 150 : 100;
+          const points = isHeadshot ? 150 : 100;
+          this.score += points;
+          this.killFeed.push({ id: this.nextKillId++, headshot: isHeadshot, points, time: this.clock.elapsedTime });
+          if (this.killFeed.length > 6) this.killFeed.shift();
 
           if (Math.random() < 0.45) {
             const dropType =
@@ -3226,8 +3349,10 @@ export class FpsGameEngine {
 
   private hurtSoundCooldown = 0;
 
-  private onEnemyHitPlayer = (dmg: number, attackerPos: THREE.Vector3): void => {
+  private onEnemyHitPlayer = (dmg: number, attackerPos: THREE.Vector3, role?: string): void => {
     if (this.state !== 'PLAYING') return;
+    if (this.spawnProtection > 0) return;
+    if (role) this.lastAttackerRole = role;
     this.player.hp = Math.max(0, this.player.hp - dmg);
     this.damageFlash = Math.min(1, this.damageFlash + 0.45);
     if (!this.lastAttackerPos) this.lastAttackerPos = new THREE.Vector3();
@@ -3388,6 +3513,9 @@ export class FpsGameEngine {
     }
     this.enemies = [];
     Enemy.resetSquad();
+    this.deaths = 0;
+    this.killFeed = [];
+    this.spawnProtection = 0;
     this.floatingDamages = [];
 
     this.player.reset(this.map);
@@ -3532,54 +3660,13 @@ export class FpsGameEngine {
       return;
     }
 
-    // Menu & modal controls when not actively in combat
-    if (this.state === 'START' && !this.isGenerating) {
-      if (pad.justPressed.a || pad.justPressed.start) {
-        this.startGame();
-      } else if (pad.justPressed.y || pad.justPressed.dpadRight) {
-        this.regenerateNewSeed();
-      } else if (pad.justPressed.back) {
-        this.toggleDebug();
-      }
-    } else if (this.state === 'PAUSED' && !this.isGenerating) {
-      if (pad.justPressed.start || pad.justPressed.a || pad.justPressed.b) {
-        this.resumeGame();
-      } else if (pad.justPressed.x) {
-        this.restartGame();
-      } else if (pad.justPressed.y) {
-        this.regenerateNewSeed();
-      } else if (pad.justPressed.back) {
-        this.toggleDebug();
-      } else if (pad.justPressed.dpadLeft || pad.justPressed.dpadRight) {
-        const order: QualityPreset[] = ['LOW', 'MEDIUM', 'HIGH'];
-        const curIdx = order.indexOf(this.quality);
-        const dir = pad.justPressed.dpadRight ? 1 : -1;
-        const nextPreset = order[(curIdx + dir + order.length) % order.length];
-        this.setQuality(nextPreset);
-      }
-    } else if (this.state === 'GAMEOVER') {
-      if (pad.justPressed.a || pad.justPressed.start) {
-        this.restartGame();
-      } else if (pad.justPressed.y) {
-        this.regenerateNewSeed();
-      }
-    } else if (this.state === 'PLAYING') {
-      // 1. Start / Options pauses game
+    // Menus (title, pause, death, settings) are navigated by the UI layer.
+    // The engine only handles the controller during combat.
+    if (this.state === 'PLAYING') {
+      // 1. Start / Options pauses game (Back / View opens the map: handled by the UI)
       if (pad.justPressed.start) {
         this.pauseGame();
         return;
-      }
-
-      // 2. Back / Select toggles F3 Debug
-      if (pad.justPressed.back) {
-        this.toggleDebug();
-      }
-
-      // 3. D-Pad Left = Mute Audio. (New Seed is only in the start/pause menus
-      // (Y): on a one-press combat button it wiped the match by accident.)
-      if (pad.justPressed.dpadLeft) {
-        this.audio.toggleMute();
-        this.emitHud();
       }
 
       // 4. Left Stick Analog Movement (deadzone & curve already applied in GamepadManager)
@@ -3658,7 +3745,7 @@ export class FpsGameEngine {
       if (rMag > 0.001) {
         const fovRatio =
           Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5)) /
-          Math.tan(THREE.MathUtils.degToRad(75 * 0.5));
+          Math.tan(THREE.MathUtils.degToRad(this.baseFov * 0.5));
         const adsLookScale = THREE.MathUtils.lerp(
           1.0,
           Math.max(0.24, fovRatio * 1.05),
@@ -3701,10 +3788,11 @@ export class FpsGameEngine {
         const baseYawSpeed = 2.75 * adsLookScale * assistSlowdown;
         const basePitchSpeed = 1.85 * adsLookScale * assistSlowdown;
 
-        this.player.yaw -= rx * baseYawSpeed * dt - assistYawDelta;
+        const padSens = this.player.sensitivityMul * THREE.MathUtils.lerp(1, this.player.adsSensitivityMul, this.weapon.adsBlend);
+        this.player.yaw -= rx * baseYawSpeed * padSens * dt - assistYawDelta;
         const maxPitch = Math.PI / 2 - 0.08;
         this.player.pitch = THREE.MathUtils.clamp(
-          this.player.pitch - ry * basePitchSpeed * dt + assistPitchDelta,
+          this.player.pitch - ry * (this.player.invertY ? -1 : 1) * basePitchSpeed * padSens * dt + assistPitchDelta,
           -maxPitch,
           maxPitch
         );
@@ -3767,8 +3855,8 @@ export class FpsGameEngine {
     if (this.isModalActive) return;
     this.keys[e.code] = true;
 
-    // Section 11: F3 toggles debug overlay & collider outlines
-    if (e.code === 'F3') {
+    // Dev builds only: F3 collider outlines, F4 new map seed
+    if (import.meta.env.DEV && e.code === 'F3') {
       e.preventDefault();
       this.debugMode = !this.debugMode;
       if (this.map) {
@@ -3778,16 +3866,10 @@ export class FpsGameEngine {
       return;
     }
 
-    // Section 11: F4 regenerates map with a new random seed
-    if (e.code === 'F4') {
+    if (import.meta.env.DEV && e.code === 'F4') {
       e.preventDefault();
       this.regenerateNewSeed();
       return;
-    }
-
-    if (e.code === 'KeyM') {
-      this.audio.toggleMute();
-      this.emitHud();
     }
 
     if (this.state === 'PLAYING') {
@@ -3988,8 +4070,8 @@ export class FpsGameEngine {
     const elapsed = this.clock.getElapsedTime();
 
     if (this.state === 'START') {
-      if (Math.abs(this.camera.fov - 75) > 0.05) {
-        this.camera.fov = 75;
+      if (Math.abs(this.camera.fov - this.baseFov) > 0.05) {
+        this.camera.fov = this.baseFov;
         this.camera.updateProjectionMatrix();
       }
       this.titleOrbitAngle += dt * 0.16;
@@ -4053,11 +4135,11 @@ export class FpsGameEngine {
     );
 
     // Optical variable magnification zoom when scoping through the ACR EOTech sight (2.0x / 3.0x / 4.0x)
-    const baseHalfTan = Math.tan(THREE.MathUtils.degToRad(75 * 0.5));
+    const baseHalfTan = Math.tan(THREE.MathUtils.degToRad(this.baseFov * 0.5));
     const scopedWorldFov = THREE.MathUtils.radToDeg(
       2 * Math.atan(baseHalfTan / this.weapon.scopeZoom)
     );
-    const targetFov = THREE.MathUtils.lerp(75, scopedWorldFov, this.weapon.adsBlend);
+    const targetFov = THREE.MathUtils.lerp(this.baseFov, scopedWorldFov, this.weapon.adsBlend);
     if (Math.abs(this.camera.fov - targetFov) > 0.01) {
       this.camera.fov = targetFov;
       this.camera.updateProjectionMatrix();
@@ -4130,6 +4212,8 @@ export class FpsGameEngine {
     this.updatePools(dt);
 
     // 4. Decay HUD timers
+    if (this.spawnProtection > 0) this.spawnProtection = Math.max(0, this.spawnProtection - dt);
+    while (this.killFeed.length > 0 && this.clock.elapsedTime - this.killFeed[0].time > 4.5) this.killFeed.shift();
     if (this.hitMarkerTimer > 0) this.hitMarkerTimer = Math.max(0, this.hitMarkerTimer - dt);
     if (this.damageFlash > 0) this.damageFlash = Math.max(0, this.damageFlash - dt * 1.8);
     if (this.damageAngleTimer > 0) {
@@ -4207,9 +4291,6 @@ export class FpsGameEngine {
     const recoilSpread = this.player.recoilPitch * 180;
     const adsSpreadFactor = THREE.MathUtils.lerp(1.0, 0.25, this.weapon.adsBlend);
 
-    const biomeInfo = this.map
-      ? this.map.getBiomeAt(this.player.position.x, this.player.position.z)
-      : { name: 'Short Grass' };
 
     let reticleOffsetX = 0;
     let reticleOffsetY = 0;
@@ -4221,23 +4302,29 @@ export class FpsGameEngine {
       }
     }
 
+    const assetFrac = this.assetsTotal > 0 ? this.assetsLoaded / this.assetsTotal : 1;
     this.onHudUpdate({
       state: this.state,
-      isGenerating: this.isGenerating,
-      generationProgress: this.generationProgress,
-      seed: this.seed,
+      isLoading: this.isLoadingScreen(),
+      loadProgress: Math.min(1, (this.generationProgress / 100) * 0.3 + assetFrac * 0.7),
+      loadDetail: this.isGenerating
+        ? 'Generating terrain'
+        : this.assetsTotal > 0 && this.assetsLoaded < this.assetsTotal
+        ? `Loading assets ${this.assetsLoaded}/${this.assetsTotal}`
+        : 'Finalizing',
       quality: this.quality,
-      debugMode: this.debugMode,
       fps: this.fps,
       playerX: this.player.position.x,
       playerY: this.player.position.y - this.player.eyeHeight,
       playerZ: this.player.position.z,
       playerYaw: this.player.yaw,
-      playerSlope: this.player.currentSlope,
-      currentBiome: biomeInfo.name,
       inWater: this.player.inShallowWater,
-      heightmapDataUrl: this.map ? this.map.heightmapDataUrl : '',
+      isSprinting: this.player.isSprinting,
       minimapSplatCanvas: this.map ? this.map.minimapSplatCanvas : null,
+      deaths: this.deaths,
+      spawnProtection: Math.max(0, this.spawnProtection),
+      killFeed: this.killFeed.map((k) => ({ ...k, age: this.clock.elapsedTime - k.time })),
+      lastAttackerRole: this.lastAttackerRole,
       hp: Math.ceil(this.player.hp),
       maxHp: this.player.maxHp,
       magAmmo: this.weapon.magAmmo,
@@ -4265,7 +4352,6 @@ export class FpsGameEngine {
       isMuted: this.audio.isMuted,
       gamepadConnected: this.gamepadConnected,
       gamepadName: this.gamepadName,
-      gamepadLayout: this.gamepadLayout,
       floatingDamages: projectedDamages,
       radarBlips,
     });

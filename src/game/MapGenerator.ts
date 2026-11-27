@@ -137,6 +137,18 @@ function loadShapesparkPlantCatalog(): Promise<ShapesparkPlantCatalog> {
 // ============================================================================
 export type QualityPreset = 'LOW' | 'MEDIUM' | 'HIGH';
 
+/** Named places shown on the minimap and the full-screen map. */
+export const MAP_LANDMARKS: { name: string; x: number; z: number }[] = [
+  { name: 'The Knoll', x: 0, z: 0 },
+  { name: 'West Bridge', x: -30, z: 30 },
+  { name: 'East Bridge', x: 37.4, z: 49 },
+  { name: 'Lake Dock', x: 80, z: 52 },
+  { name: 'West Hut', x: -70, z: -30 },
+  { name: 'Southeast Hut', x: 70, z: 70 },
+  { name: 'North Hut', x: 30, z: -60 },
+  { name: 'Insertion Point', x: 0, z: 95 },
+];
+
 export const CONFIG = {
   MAP_SIZE: 240,
   HALF_SIZE: 120,
@@ -391,6 +403,7 @@ export class MossyHollowMap {
   public readonly seed: number;
   public readonly heights: Float32Array;
   private cachedMaxHeight = NaN;
+  private terrainSplatCanvas: HTMLCanvasElement | null = null;
   /** Highest terrain point (computed once, used to end upward ray-marches early). */
   public get maxTerrainHeight(): number {
     if (Number.isNaN(this.cachedMaxHeight)) {
@@ -505,7 +518,6 @@ export class MossyHollowMap {
     this.generateHeightfield();
     this.computeNormalsAndSlopes();
     this.generateVegetationAndBiomes();
-    this.generateHeightmapPreview();
 
     this.buildSkyAndAtmosphere(isSoftwareGl);
     this.buildTerrainMesh(isSoftwareGl);
@@ -519,6 +531,7 @@ export class MossyHollowMap {
     this.lastGrassCenterX = 9999;
     this.updateGrassAroundPlayer(CONFIG.PLAYER_SPAWN.x, CONFIG.PLAYER_SPAWN.z);
     this.buildNavGrid();
+    this.buildTacticalMap();
 
     this.colliderDebugGroup.visible = false;
     this.rootGroup.add(this.colliderDebugGroup);
@@ -1201,27 +1214,8 @@ export class MossyHollowMap {
     }
     nCtx.putImageData(nImg, 0, 0);
 
-    // Save a copy for the HUD minimap background
-    this.minimapSplatCanvas.width = 128;
-    this.minimapSplatCanvas.height = 128;
-    const mCtx = this.minimapSplatCanvas.getContext('2d')!;
-    mCtx.drawImage(canvas, 0, 0, 128, 128);
-    // Draw wooden bridge markers onto minimap
-    for (const b of BRIDGE_LOCATIONS) {
-      const mx = ((b.cx + CONFIG.HALF_SIZE) / CONFIG.MAP_SIZE) * 128;
-      const mz = ((b.cz + CONFIG.HALF_SIZE) / CONFIG.MAP_SIZE) * 128;
-      const mw = Math.max(3, (b.deckW / CONFIG.MAP_SIZE) * 128);
-      const ml = Math.max(7, ((b.spanLen + b.rampLen * 1.4) / CONFIG.MAP_SIZE) * 128);
-      mCtx.save();
-      mCtx.translate(mx, mz);
-      mCtx.rotate(-b.yaw);
-      mCtx.fillStyle = '#c89b62';
-      mCtx.fillRect(-mw * 0.5, -ml * 0.5, mw, ml);
-      mCtx.strokeStyle = '#473019';
-      mCtx.lineWidth = 0.8;
-      mCtx.strokeRect(-mw * 0.5, -ml * 0.5, mw, ml);
-      mCtx.restore();
-    }
+    // The HUD map is drawn later (buildTacticalMap) once structures exist.
+    this.terrainSplatCanvas = canvas;
 
     const splatTex = new THREE.CanvasTexture(canvas);
     splatTex.colorSpace = THREE.SRGBColorSpace;
@@ -1419,15 +1413,13 @@ export class MossyHollowMap {
         const u = x / texSize;
         const w1 = waveHeightFn(u, v);
         const w2 = waveHeightFn((u + 0.37) % 1, (v + 0.61) % 1);
-        // Cellular caustic ridge interference + directional current ripples
-        const ridge1 = Math.pow(clamp(1.0 - Math.abs(w1 - w2) * 1.65, 0, 1), 3.0);
-        const ridge2 = Math.pow(clamp(0.5 + 0.5 * Math.sin((u * 6 - v * 5) * TAU + w1 * 2.2), 0, 1), 3.8);
-        const caustic = clamp(ridge1 * 0.78 + ridge2 * 0.48, 0, 1);
-
-        // Deep emerald-azure base blended with bright turquoise caustics
-        const r = clamp(Math.round(22 + w1 * 14 + caustic * 145), 0, 255);
-        const g = clamp(Math.round(114 + w1 * 22 + caustic * 124), 0, 255);
-        const b = clamp(Math.round(152 + w1 * 24 + caustic * 98), 0, 255);
+        // Near-white with gentle variation: the real colour comes from depth,
+        // transparency and sky reflection in the shader (caustics belong on the
+        // riverbed, not painted on the surface).
+        const lum = 236 + w1 * 10 + w2 * 6;
+        const r = clamp(Math.round(lum), 0, 255);
+        const g = clamp(Math.round(lum + 2), 0, 255);
+        const b = clamp(Math.round(lum + 1), 0, 255);
 
         const idx = (y * texSize + x) * 4;
         wImg.data[idx] = r;
@@ -1549,23 +1541,53 @@ export class MossyHollowMap {
     shorelineFoamTex.wrapS = THREE.ClampToEdgeWrapping;
     shorelineFoamTex.wrapT = THREE.ClampToEdgeWrapping;
 
+    // Water depth (R: 0 at the shore .. 1 at 3 m deep) for colour and clarity
+    const depthSize = 256;
+    const depthCanvas = document.createElement('canvas');
+    depthCanvas.width = depthSize;
+    depthCanvas.height = depthSize;
+    const dCtx = depthCanvas.getContext('2d')!;
+    const dImg = dCtx.createImageData(depthSize, depthSize);
+    for (let py = 0; py < depthSize; py++) {
+      const wz = -CONFIG.HALF_SIZE + (py / (depthSize - 1)) * CONFIG.MAP_SIZE;
+      for (let px = 0; px < depthSize; px++) {
+        const wx = -CONFIG.HALF_SIZE + (px / (depthSize - 1)) * CONFIG.MAP_SIZE;
+        const depth = clamp((CONFIG.WATER_LEVEL - this.getHeightAt(wx, wz)) / 3.0, 0, 1);
+        const idx = (py * depthSize + px) * 4;
+        const v = Math.round(depth * 255);
+        dImg.data[idx] = v;
+        dImg.data[idx + 1] = v;
+        dImg.data[idx + 2] = v;
+        dImg.data[idx + 3] = 255;
+      }
+    }
+    dCtx.putImageData(dImg, 0, 0);
+    const waterDepthTex = new THREE.CanvasTexture(depthCanvas);
+    waterDepthTex.wrapS = THREE.ClampToEdgeWrapping;
+    waterDepthTex.wrapT = THREE.ClampToEdgeWrapping;
+
     const waterGeo = new THREE.PlaneGeometry(CONFIG.MAP_SIZE, CONFIG.MAP_SIZE, 128, 128);
     waterGeo.rotateX(-Math.PI / 2);
 
+    // Dielectric water: no metalness (that made it look like tinted chrome).
+    // Reflections come from the sky environment map with natural Fresnel.
     const waterMat = new THREE.MeshStandardMaterial({
-      color: 0xd8f3ff,
+      color: 0xffffff,
       map: this.waterColorTex,
       normalMap: this.waterNormalTex,
-      normalScale: new THREE.Vector2(0.65, 0.65),
-      roughness: 0.1,
-      metalness: 0.3,
+      normalScale: new THREE.Vector2(0.55, 0.55),
+      roughness: 0.045,
+      metalness: 0.0,
+      envMapIntensity: 1.15,
       transparent: true,
-      opacity: 0.85,
+      opacity: 1.0,
+      depthWrite: false,
     });
 
     waterMat.onBeforeCompile = (shader) => {
       shader.uniforms.uTime = this.windUniforms.uTime;
       shader.uniforms.uFoamMap = { value: shorelineFoamTex };
+      shader.uniforms.uDepthMap = { value: waterDepthTex };
 
       shader.vertexShader =
         `uniform float uTime;\nvarying vec2 vWorldUv;\nvarying vec2 vWorldPosXZ;\n` +
@@ -1593,8 +1615,28 @@ export class MossyHollowMap {
           );
 
       shader.fragmentShader =
-        `uniform float uTime;\nuniform sampler2D uFoamMap;\nvarying vec2 vWorldUv;\nvarying vec2 vWorldPosXZ;\n` +
-        shader.fragmentShader.replace(
+        `uniform float uTime;\nuniform sampler2D uFoamMap;\nuniform sampler2D uDepthMap;\nvarying vec2 vWorldUv;\nvarying vec2 vWorldPosXZ;\nfloat gWaterDepth = 0.0;\nfloat gWaterFoam = 0.0;\n` +
+        shader.fragmentShader
+        // Two normal-map layers drifting in different directions (no visible tiling)
+        .replace(
+          'vec3 mapN = texture2D( normalMap, vNormalMapUv ).xyz * 2.0 - 1.0;',
+          `vec2 nFlow = normalize((texture2D(uFoamMap, vWorldUv).gb - 0.5) * 2.0 + vec2(-0.001, -0.001));
+           vec3 nA = texture2D( normalMap, vNormalMapUv - nFlow * uTime * 0.035 ).xyz * 2.0 - 1.0;
+           vec3 nB = texture2D( normalMap, vNormalMapUv * 2.3 + vec2(0.021, -0.034) * uTime + 0.37 ).xyz * 2.0 - 1.0;
+           vec3 nC = texture2D( normalMap, vNormalMapUv * 0.37 + vec2(-0.008, 0.006) * uTime ).xyz * 2.0 - 1.0;
+           vec3 mapN = normalize(vec3(nA.xy + nB.xy * 0.6 + nC.xy * 0.8, nA.z * nB.z * nC.z));
+           // Calmer surface in the still lake, choppier where the river runs fast
+           mapN.xy *= mix(0.7, 1.25, texture2D(uFoamMap, vWorldUv).a);`
+        )
+        // Depth- and angle-dependent opacity (Fresnel): clear in the shallows, opaque at grazing angles
+        .replace(
+          '#include <opaque_fragment>',
+          `float waterFresnel = pow(1.0 - clamp(dot(normalize(vViewPosition), normal), 0.0, 1.0), 4.0);
+           float clarity = mix(0.38, 0.93, smoothstep(0.0, 0.75, gWaterDepth));
+           diffuseColor.a = clamp(max(clarity, gWaterFoam * 0.95) + waterFresnel * 0.5, 0.0, 1.0);
+           #include <opaque_fragment>`
+        )
+        .replace(
           '#include <map_fragment>',
           `#ifdef USE_MAP
              vec4 flowSample = texture2D(uFoamMap, vWorldUv);
@@ -1615,18 +1657,37 @@ export class MossyHollowMap {
              vec4 texelB = texture2D(map, uvB);
              vec4 sampledDiffuseColor = mix(texelA, texelB, flowLerp);
 
+             // Body colour from depth: sunlit green-brown shallows to deep blue-green
+             gWaterDepth = texture2D(uDepthMap, vWorldUv).r;
+             vec3 shallowCol = vec3(0.105, 0.150, 0.098);
+             vec3 midCol = vec3(0.034, 0.090, 0.080);
+             vec3 deepCol = vec3(0.010, 0.040, 0.052);
+             vec3 bodyCol = mix(shallowCol, midCol, smoothstep(0.0, 0.35, gWaterDepth));
+             bodyCol = mix(bodyCol, deepCol, smoothstep(0.35, 1.0, gWaterDepth));
+
+             // Caustic light dancing on the visible bed in the shallows
+             vec2 cp = vWorldPosXZ * 1.6;
+             float c1 = sin(cp.x + uTime * 1.3 + sin(cp.y * 1.7 + uTime * 0.9) * 1.4);
+             float c2 = sin(cp.y * 1.2 - uTime * 1.1 + sin(cp.x * 1.3 - uTime * 0.7) * 1.6);
+             float caustic = pow(clamp(1.0 - abs(c1 + c2) * 0.5, 0.0, 1.0), 6.0);
+             bodyCol += vec3(0.16, 0.19, 0.13) * caustic * (1.0 - smoothstep(0.0, 0.3, gWaterDepth)) * 0.6;
+             sampledDiffuseColor.rgb *= bodyCol;
+
              // Animated whitewater current ribbons rushing downstream along the river channel
              float alongCoord = dot(vWorldPosXZ, flowDir);
              float acrossCoord = dot(vWorldPosXZ, vec2(-flowDir.y, flowDir.x));
              float streamRibbon1 = sin(acrossCoord * 3.4 + sin(alongCoord * 0.35 - uTime * 4.2) * 1.2);
              float streamRibbon2 = cos(acrossCoord * 5.8 - alongCoord * 0.55 + uTime * 5.6);
-             float whitewaterCurrent = smoothstep(0.68, 0.96, streamRibbon1 * 0.6 + streamRibbon2 * 0.4)
-                                     * smoothstep(0.32, 0.72, flowSample.a) * 0.48;
+             float whitewaterCurrent = smoothstep(0.74, 0.97, streamRibbon1 * 0.6 + streamRibbon2 * 0.4)
+                                     * smoothstep(0.45, 0.85, flowSample.a) * 0.32;
 
              // Animated shoreline & bridge-pier wake foam
              float foamRipple = 0.5 + 0.5 * sin(foamMask * 18.0 - uTime * 4.6 + alongCoord * 0.9);
-             float foamAmt = smoothstep(0.26, 0.76, foamMask) * (0.62 + 0.38 * foamRipple) + whitewaterCurrent;
-             sampledDiffuseColor.rgb = mix(sampledDiffuseColor.rgb, vec3(0.94, 0.99, 1.0), clamp(foamAmt, 0.0, 0.92));
+             // Break the foam into bubbly patches instead of solid bands
+             float foamBreak = 0.5 + 0.5 * sin(vWorldPosXZ.x * 7.3 + uTime * 0.7) * sin(vWorldPosXZ.y * 6.1 - uTime * 0.5);
+             float foamAmt = smoothstep(0.32, 0.8, foamMask) * (0.45 + 0.4 * foamRipple) * (0.55 + 0.45 * foamBreak) + whitewaterCurrent;
+             gWaterFoam = clamp(foamAmt, 0.0, 0.85);
+             sampledDiffuseColor.rgb = mix(sampledDiffuseColor.rgb, vec3(0.82, 0.86, 0.84), gWaterFoam);
              diffuseColor *= sampledDiffuseColor;
            #endif`
         );
@@ -1640,6 +1701,7 @@ export class MossyHollowMap {
       this.waterColorTex,
       this.waterNormalTex,
       shorelineFoamTex,
+      waterDepthTex,
       waterGeo,
       waterMat
     );
@@ -3085,7 +3147,7 @@ vec3 rockPerturbNormal(vec3 surfPos, vec3 surfNorm, float bumpH, float bumpScale
     const grassMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
       side: THREE.DoubleSide,
-      roughness: 0.84,
+      roughness: 0.72, // a little waxy sheen on sunlit blades
       metalness: 0.02,
       emissive: 0x091405,
       emissiveIntensity: 0.05,
@@ -3131,6 +3193,21 @@ vec3 rockPerturbNormal(vec3 surfPos, vec3 surfNorm, float bumpH, float bumpScale
              vec3 tipCol  = vec3(0.185, 0.455, 0.065); // Sunlit natural green blade tip
              vec3 bladeGrad = mix(rootCol, midCol, smoothstep(0.0, 0.52, vGrassHeight));
              bladeGrad = mix(bladeGrad, tipCol, smoothstep(0.48, 1.0, vGrassHeight));
+
+             // Natural meadow variation: large lush/dry patches, smaller clumps,
+             // sun-dried tips, and darker, denser roots.
+             vec2 gp = vGrassWorldPos.xz;
+             float patchN = sin(gp.x * 0.071 + sin(gp.y * 0.053) * 1.7) * sin(gp.y * 0.083 - sin(gp.x * 0.047) * 1.3);
+             float clumpN = sin(gp.x * 0.61 + gp.y * 0.37) * sin(gp.y * 0.53 - gp.x * 0.29);
+             float dryness = smoothstep(-0.15, 0.85, patchN * 0.8 + clumpN * 0.25);
+             vec3 dryCol = vec3(0.235, 0.255, 0.075);   // straw-olive
+             vec3 lushCol = vec3(0.060, 0.215, 0.040);  // deep summer green
+             bladeGrad = mix(bladeGrad, bladeGrad * (lushCol / midCol), (1.0 - dryness) * 0.35);
+             bladeGrad = mix(bladeGrad, mix(bladeGrad, dryCol, 0.55), dryness * 0.6);
+             // Dry, lighter tips on the drier patches
+             bladeGrad = mix(bladeGrad, vec3(0.34, 0.33, 0.13), smoothstep(0.72, 1.0, vGrassHeight) * (0.18 + dryness * 0.4));
+             // Ambient occlusion at the base of the clump
+             bladeGrad *= mix(0.55, 1.0, smoothstep(0.0, 0.38, vGrassHeight));
 
              // Moving cloud dapple & root ambient occlusion
              float cloudDapple = 0.90 + 0.14 * sin(vGrassWorldPos.x * 0.075 + vGrassWorldPos.z * 0.065 + uTime * 0.22);
@@ -3716,16 +3793,166 @@ vec3 rockPerturbNormal(vec3 surfPos, vec3 surfNorm, float bumpH, float bumpScale
       return m;
     };
 
+    // ---- Detail helpers (visual only; gameplay colliders are unchanged) ----
+    const detailRand = mulberry32(this.seed + 4242);
+    const addDecorMesh = (
+      geo: THREE.BufferGeometry,
+      mat: THREE.Material,
+      x: number,
+      y: number,
+      z: number,
+      rx = 0,
+      ry = 0,
+      rz = 0,
+      sx = 1,
+      sy = 1,
+      sz = 1
+    ): THREE.Mesh => {
+      const m = new THREE.Mesh(geo, mat);
+      m.position.set(x, y, z);
+      m.rotation.set(rx, ry, rz);
+      m.scale.set(sx, sy, sz);
+      m.castShadow = !isSoftwareGl;
+      m.receiveShadow = !isSoftwareGl;
+      this.rootGroup.add(m);
+      this.shootables.push(m);
+      return m;
+    };
+    /** Invisible gameplay box (when the visible shape is built from smaller parts). */
+    const addColliderBox = (x: number, y: number, z: number, w: number, h: number, d: number, walkableTop = false) => {
+      this.addCollider({
+        type: 'aabb',
+        minX: x - w * 0.5,
+        maxX: x + w * 0.5,
+        minY: y,
+        maxY: y + h,
+        minZ: z - d * 0.5,
+        maxZ: z + d * 0.5,
+        cx: x,
+        cz: z,
+        w,
+        d,
+        walkableTop,
+      });
+    };
+
+    // Weathered slate shingle texture for roofs
+    const shingleCanvas = document.createElement('canvas');
+    shingleCanvas.width = 256;
+    shingleCanvas.height = 256;
+    const shCtx = shingleCanvas.getContext('2d')!;
+    shCtx.fillStyle = '#2b2a28';
+    shCtx.fillRect(0, 0, 256, 256);
+    const shRand = mulberry32(this.seed + 99);
+    for (let row = 0; row < 8; row++) {
+      const yy = row * 32;
+      const off = row % 2 === 0 ? 0 : 16;
+      for (let col = -1; col < 9; col++) {
+        const xx = col * 32 + off;
+        const v = 52 + Math.floor(shRand() * 34);
+        shCtx.fillStyle = `rgb(${v}, ${v - 3}, ${v - 8})`;
+        shCtx.fillRect(xx + 1, yy + 1, 30, 30);
+        shCtx.fillStyle = 'rgba(0,0,0,0.35)';
+        shCtx.fillRect(xx + 1, yy + 26, 30, 5); // shadow under the overlapping row
+        if (shRand() < 0.18) {
+          shCtx.fillStyle = 'rgba(70, 92, 52, 0.45)'; // moss
+          shCtx.fillRect(xx + 3 + shRand() * 12, yy + 4 + shRand() * 10, 10 + shRand() * 10, 6 + shRand() * 8);
+        }
+      }
+    }
+    const shingleTex = new THREE.CanvasTexture(shingleCanvas);
+    shingleTex.colorSpace = THREE.SRGBColorSpace;
+    shingleTex.wrapS = THREE.RepeatWrapping;
+    shingleTex.wrapT = THREE.RepeatWrapping;
+    shingleTex.repeat.set(4, 2);
+    const roofMat = new THREE.MeshStandardMaterial({ map: shingleTex, roughness: 0.82, metalness: 0.05 });
+    const flagMat = new THREE.MeshStandardMaterial({ color: 0x5a1a14, roughness: 0.9, side: THREE.DoubleSide });
+    const rubbleGeo = new THREE.DodecahedronGeometry(0.5, 0);
+    const bagGeo = new THREE.SphereGeometry(0.5, 10, 6);
+    this.disposables.push(shingleTex, roofMat, flagMat, rubbleGeo, bagGeo);
+
+    /** A few loose stones around a point, sitting on the terrain. */
+    const scatterRubble = (cx: number, cz: number, radius: number, count: number) => {
+      for (let i = 0; i < count; i++) {
+        const a = detailRand() * Math.PI * 2;
+        const r = radius * Math.sqrt(detailRand());
+        const x = cx + Math.cos(a) * r;
+        const z = cz + Math.sin(a) * r;
+        const sz = 0.18 + detailRand() * 0.32;
+        addDecorMesh(
+          rubbleGeo,
+          detailRand() < 0.5 ? stoneMat : darkStoneMat,
+          x,
+          this.getHeightAt(x, z) + sz * 0.18,
+          z,
+          detailRand() * 3,
+          detailRand() * 3,
+          detailRand() * 3,
+          sz * (0.9 + detailRand() * 0.5),
+          sz * (0.6 + detailRand() * 0.3),
+          sz * (0.9 + detailRand() * 0.4)
+        );
+      }
+    };
+
+    /**
+     * Masonry detail around a plain wall box: foundation plinth, broken coping
+     * stones with an uneven ruined skyline, end pilasters and rubble.
+     */
+    const decorateWall = (x: number, y: number, z: number, w: number, h: number, d: number) => {
+      const alongX = w >= d;
+      const L = alongX ? w : d;
+      const T = alongX ? d : w;
+      const box = (along: number, height: number, thick: number, cxOff: number, cy: number, mat: THREE.Material) =>
+        addDecorBox(
+          alongX ? x + cxOff : x,
+          cy,
+          alongX ? z : z + cxOff,
+          alongX ? along : thick,
+          height,
+          alongX ? thick : along,
+          mat
+        );
+      // Foundation plinth
+      box(L + 0.1, 0.42, T + 0.22, 0, y + 0.21, darkStoneMat);
+      // Ruined top: blocks of varying height, some missing, each with a coping stone
+      const segs = Math.max(2, Math.round(L / 0.9));
+      const segL = L / segs;
+      for (let i = 0; i < segs; i++) {
+        const off = -L / 2 + segL * (i + 0.5);
+        if (detailRand() < 0.18) continue; // fallen stone
+        const extra = detailRand() < 0.55 ? detailRand() * 0.42 : 0;
+        if (extra > 0.04) box(segL - 0.03, extra, T, off, y + h + extra / 2, stoneMat);
+        box(segL - 0.05, 0.14, T + 0.1, off, y + h + extra + 0.07, darkStoneMat);
+      }
+      // Pilasters at both ends
+      for (const e of [-1, 1]) {
+        box(0.34, h + 0.12, T + 0.16, e * (L / 2 - 0.15), y + (h + 0.12) / 2, darkStoneMat);
+      }
+      // Rubble at the ends (breach debris) and a little along the base
+      for (const e of [-1, 1]) {
+        const ex = alongX ? x + e * (L / 2 + 0.45) : x;
+        const ez = alongX ? z : z + e * (L / 2 + 0.45);
+        scatterRubble(ex, ez, 0.8, 3 + Math.floor(detailRand() * 3));
+      }
+    };
+
     // 1. RUINED OUTPOST ON THE KNOLL (0, 0)
     const outpostY = this.getHeightAt(0, 0) - 0.15;
     // 4 broken square perimeter walls (12x12 units, 3u high, with doorway/breach gaps)
-    addBoxStruct(-3.8, outpostY, -6, 4.4, 2.8, 0.7, stoneMat, true);
-    addBoxStruct(3.8, outpostY, -6, 4.4, 2.4, 0.7, stoneMat, true);
-    addBoxStruct(-3.8, outpostY, 6, 4.4, 2.6, 0.7, stoneMat, true);
-    addBoxStruct(3.8, outpostY, 6, 4.4, 2.9, 0.7, stoneMat, true);
-    addBoxStruct(-6, outpostY, -3.8, 0.7, 2.9, 4.4, stoneMat, true);
-    addBoxStruct(-6, outpostY, 3.8, 0.7, 2.3, 4.4, stoneMat, true);
-    addBoxStruct(6, outpostY, 3.8, 0.7, 2.7, 4.4, stoneMat, true);
+    const outpostWalls: [number, number, number, number, number][] = [
+      [-3.8, -6, 4.4, 2.8, 0.7],
+      [3.8, -6, 4.4, 2.4, 0.7],
+      [-3.8, 6, 4.4, 2.6, 0.7],
+      [3.8, 6, 4.4, 2.9, 0.7],
+      [-6, -3.8, 0.7, 2.9, 4.4],
+      [-6, 3.8, 0.7, 2.3, 4.4],
+      [6, 3.8, 0.7, 2.7, 4.4],
+    ];
+    for (const [wx, wz, ww, wh, wd] of outpostWalls) {
+      addBoxStruct(wx, outpostY, wz, ww, wh, wd, stoneMat, true);
+      decorateWall(wx, outpostY, wz, ww, wh, wd);
+    }
 
     // 2-Story Watchtower in NE corner (x: 3.6, z: -3.6) with walkable ramp
     const tx = 3.6;
@@ -3771,6 +3998,71 @@ vec3 rockPerturbNormal(vec3 surfPos, vec3 surfNorm, float bumpH, float bumpScale
       rampEndY: outpostY,         // at maxZ
     });
 
+    // ---- Watchtower detail ----
+    {
+      const top = outpostY + 6.2;
+      // Roof beam frame and a shingled pyramid roof
+      for (const [bx, bz, bw, bd] of [
+        [tx, tz - 1.5, 3.4, 0.22],
+        [tx, tz + 1.5, 3.4, 0.22],
+        [tx - 1.5, tz, 0.22, 3.4],
+        [tx + 1.5, tz, 0.22, 3.4],
+      ] as [number, number, number, number][]) {
+        addDecorBox(bx, top - 0.1, bz, bw, 0.24, bd, darkWoodMat);
+      }
+      const roofGeo = new THREE.ConeGeometry(2.95, 1.45, 4, 1);
+      this.disposables.push(roofGeo);
+      addDecorMesh(roofGeo, roofMat, tx, top + 0.72, tz, 0, Math.PI / 4, 0);
+      addDecorBox(tx, top + 1.5, tz, 0.16, 0.25, 0.16, darkWoodMat); // finial
+      // Flag on the north-east post
+      addDecorBox(tx + 1.5, top + 0.9, tz - 1.5, 0.06, 1.8, 0.06, ironMat);
+      const flagGeo = new THREE.PlaneGeometry(1.1, 0.62, 6, 2);
+      const fp = flagGeo.attributes.position;
+      for (let i = 0; i < fp.count; i++) fp.setZ(i, Math.sin(fp.getX(i) * 4.5) * 0.07); // cloth ripple
+      flagGeo.computeVertexNormals();
+      this.disposables.push(flagGeo);
+      addDecorMesh(flagGeo, flagMat, tx + 1.5 + 0.56, top + 1.45, tz - 1.5, 0, 0.35, 0);
+
+      // X cross-bracing under the deck on the north, west and east faces
+      const braceH = 2.75;
+      const span = 3.0;
+      const len = Math.hypot(span, braceH);
+      const ang = Math.atan2(braceH, span);
+      for (const sgn of [-1, 1]) {
+        addDecorBox(tx, outpostY + braceH / 2 + 0.05, tz - 1.62, len, 0.14, 0.1, darkWoodMat, 0, 0, sgn * ang);
+        addDecorBox(tx - 1.62, outpostY + braceH / 2 + 0.05, tz, 0.1, 0.14, len, darkWoodMat, sgn * ang, 0, 0);
+        addDecorBox(tx + 1.62, outpostY + braceH / 2 + 0.05, tz, 0.1, 0.14, len, darkWoodMat, sgn * ang, 0, 0);
+      }
+      // Deck plank seams
+      for (let i = -4; i <= 4; i++) {
+        addDecorBox(tx, outpostY + 3.152, tz + i * 0.4, 3.5, 0.012, 0.03, darkWoodMat);
+      }
+      // West railing (posts + rails); north and east have the solid parapet
+      for (const oz of [-1.5, 0, 1.5]) addDecorBox(tx - 1.7, outpostY + 3.65, tz + oz, 0.12, 1.0, 0.12, darkWoodMat);
+      addDecorBox(tx - 1.7, outpostY + 4.12, tz, 0.1, 0.1, 3.2, woodMat);
+      addDecorBox(tx - 1.7, outpostY + 3.68, tz, 0.08, 0.08, 3.2, woodMat);
+      // Sandbags along the top of the north parapet
+      for (let i = 0; i < 6; i++) {
+        addDecorMesh(bagGeo, sandbagMat, tx - 1.45 + i * 0.58, outpostY + 3.15 + 0.9 + 0.12, tz - 1.65, 0, detailRand() * 0.3 - 0.15, 0, 0.6, 0.26, 0.4);
+      }
+      // Ramp handrails (follow the ramp slope) with posts
+      const rampAng = 0.64;
+      const nY = Math.cos(rampAng);
+      const nZ = Math.sin(rampAng);
+      const axY = -Math.sin(rampAng);
+      const axZ = Math.cos(rampAng);
+      const rcY = outpostY + 1.5;
+      const rcZ = tz + 3.6;
+      for (const sx of [-0.84, 0.84]) {
+        addDecorBox(tx + sx, rcY + nY * 0.95, rcZ + nZ * 0.95, 0.08, 0.1, 4.4, woodMat, rampAng, 0, 0);
+        for (const t of [-2.0, 0, 2.0]) {
+          const py = rcY + axY * t + nY * 0.12;
+          const pz = rcZ + axZ * t + nZ * 0.12;
+          addDecorBox(tx + sx, py + 0.45, pz, 0.1, 0.92, 0.1, darkWoodMat);
+        }
+      }
+    }
+
     // 2 Cylindrical Barrels & Sandbags inside/around Outpost (Crates added dynamically via Crate.fbx)
     [
       [-1.2, 2.2],
@@ -3782,6 +4074,11 @@ vec3 rockPerturbNormal(vec3 surfPos, vec3 surfNorm, float bumpH, float bumpScale
       bm.receiveShadow = !isSoftwareGl;
       this.rootGroup.add(bm);
       this.shootables.push(bm);
+      // Iron hoops and lid rim
+      const hoopGeo = new THREE.CylinderGeometry(0.47, 0.47, 0.06, 14, 1, true);
+      this.disposables.push(hoopGeo);
+      for (const hy of [0.12, 0.42, 0.83, 1.13]) addDecorMesh(hoopGeo, ironMat, bx, outpostY + hy, bz);
+      addDecorMesh(new THREE.CylinderGeometry(0.4, 0.4, 0.03, 14), ironMat, bx, outpostY + 1.26, bz);
       this.addCollider({
         type: 'cylinder',
         x: bx,
@@ -3792,9 +4089,39 @@ vec3 rockPerturbNormal(vec3 surfPos, vec3 surfNorm, float bumpH, float bumpScale
       });
     });
 
-    // Sandbag cover walls
-    addBoxStruct(0, outpostY, 7.6, 3.2, 0.95, 0.75, sandbagMat, true);
-    addBoxStruct(-7.6, outpostY, 0, 0.75, 0.95, 3.2, sandbagMat, true);
+    // Sandbag cover walls: same collision box as before, built from stacked bags
+    const sandbagWall = (cx: number, cz: number, length: number, alongX: boolean) => {
+      addColliderBox(cx, outpostY, cz, alongX ? length : 0.75, 0.95, alongX ? 0.75 : length, true);
+      const rows = 4;
+      for (let row = 0; row < rows; row++) {
+        const n = Math.round(length / 0.56) - (row === rows - 1 ? 1 : 0);
+        const stagger = row % 2 === 0 ? 0 : 0.28;
+        for (let i = 0; i < n; i++) {
+          const t = -length / 2 + 0.3 + stagger + i * 0.56;
+          if (t > length / 2 - 0.25) continue;
+          for (const layer of [-0.17, 0.17]) {
+            const jitter = (detailRand() - 0.5) * 0.06;
+            const bx = alongX ? cx + t : cx + layer + jitter;
+            const bz = alongX ? cz + layer + jitter : cz + t;
+            addDecorMesh(
+              bagGeo,
+              sandbagMat,
+              bx,
+              outpostY + 0.13 + row * 0.22,
+              bz,
+              (detailRand() - 0.5) * 0.08,
+              (alongX ? 0 : Math.PI / 2) + (detailRand() - 0.5) * 0.2,
+              (detailRand() - 0.5) * 0.08,
+              0.6,
+              0.27,
+              0.4
+            );
+          }
+        }
+      }
+    };
+    sandbagWall(0, 7.6, 3.2, true);
+    sandbagWall(-7.6, 0, 3.2, false);
 
     // =========================================================================
     // 2. ENGINEERED ARCH-TRUSS TIMBER & STONE BRIDGES (Terrain-Adaptive Elevation)
@@ -4209,11 +4536,52 @@ vec3 rockPerturbNormal(vec3 surfPos, vec3 surfNorm, float bumpH, float bumpScale
     for (const [hx, hz] of huts) {
       const hy = this.getHeightAt(hx, hz) - 0.2;
       // Back wall, Left wall, Right wall, and broken Front wall with doorway gap
-      addBoxStruct(hx, hy, hz - 2.5, 5.4, 2.7, 0.5, stoneMat, true);
-      addBoxStruct(hx - 2.5, hy, hz, 0.5, 2.6, 5.4, stoneMat, true);
-      addBoxStruct(hx + 2.5, hy, hz, 0.5, 2.4, 5.4, stoneMat, true);
-      addBoxStruct(hx - 1.7, hy, hz + 2.5, 1.8, 2.5, 0.5, stoneMat, true);
-      addBoxStruct(hx + 1.7, hy, hz + 2.5, 1.8, 2.2, 0.5, stoneMat, true);
+      const hutWalls: [number, number, number, number, number][] = [
+        [hx, hz - 2.5, 5.4, 2.7, 0.5],
+        [hx - 2.5, hz, 0.5, 2.6, 5.4],
+        [hx + 2.5, hz, 0.5, 2.4, 5.4],
+        [hx - 1.7, hz + 2.5, 1.8, 2.5, 0.5],
+        [hx + 1.7, hz + 2.5, 1.8, 2.2, 0.5],
+      ];
+      for (const [wx, wz, ww, wh, wd] of hutWalls) {
+        addBoxStruct(wx, hy, wz, ww, wh, wd, stoneMat, true);
+        decorateWall(wx, hy, wz, ww, wh, wd);
+      }
+
+      // Timber door lintel and posts
+      addDecorBox(hx, hy + 2.12, hz + 2.5, 2.1, 0.22, 0.6, darkWoodMat);
+      for (const sx of [-0.86, 0.86]) addDecorBox(hx + sx, hy + 1.05, hz + 2.5, 0.14, 2.1, 0.56, darkWoodMat);
+
+      // Shuttered windows on the side walls (frame + dark opening)
+      for (const sx of [-1, 1]) {
+        const wxp = hx + sx * 2.77;
+        addDecorBox(wxp, hy + 1.55, hz - 0.3, 0.06, 0.78, 0.95, darkWoodMat);
+        addDecorBox(wxp + sx * 0.02, hy + 1.55, hz - 0.3, 0.04, 0.6, 0.76, ironMat);
+        addDecorBox(wxp + sx * 0.04, hy + 1.55, hz - 0.3, 0.03, 0.06, 0.8, darkWoodMat); // mullion
+      }
+
+      // Chimney on the back-left corner
+      addDecorBox(hx - 2.05, hy + 2.3, hz - 2.05, 0.75, 4.6, 0.75, darkStoneMat);
+      addDecorBox(hx - 2.05, hy + 4.65, hz - 2.05, 0.9, 0.14, 0.9, stoneMat);
+
+      // Half-collapsed pitched roof: ridge beam, shingles on the back slope,
+      // bare rafters on the front slope.
+      const eaveY = hy + 2.95; // above the broken wall tops
+      const ridgeY = hy + 4.0;
+      const halfSpan = 2.95;
+      const pitch = Math.atan2(ridgeY - eaveY, halfSpan);
+      const slopeLen = Math.hypot(halfSpan, ridgeY - eaveY) + 0.25;
+      addDecorBox(hx, ridgeY, hz, 6.0, 0.2, 0.2, darkWoodMat);
+      for (const gx of [-2.5, 2.5]) addDecorBox(hx + gx, (eaveY + ridgeY) / 2, hz, 0.18, ridgeY - eaveY + 0.1, 0.18, darkWoodMat);
+      // (rotation.x < 0 lifts the +z end: the back slope rises toward the ridge)
+      addDecorBox(hx, (eaveY + ridgeY) / 2 + 0.06, hz - halfSpan / 2, 6.1, 0.1, slopeLen, roofMat, -pitch, 0, 0);
+      for (let i = 0; i < 6; i++) {
+        if (i === 2 || i === 4) continue; // missing rafters
+        const rxp = hx - 2.5 + i;
+        addDecorBox(rxp, (eaveY + ridgeY) / 2, hz + halfSpan / 2, 0.12, 0.14, slopeLen, darkWoodMat, pitch, 0, 0);
+      }
+      // Fallen roof debris inside the hut
+      scatterRubble(hx + 0.8, hz + 0.9, 1.0, 5);
     }
 
     // 4. WOODEN LAKE PORT / DOCK ON EASTERN POND SHORE AT (77, 52)
@@ -4246,6 +4614,34 @@ vec3 rockPerturbNormal(vec3 surfPos, vec3 surfNorm, float bumpH, float bumpScale
         addBoxStruct(px, deckTopY + 0.005, pz, 0.32, 0.46, 0.32, ironMat, false);
       }
     });
+
+    // Deck plank seams
+    for (let x = 70.6; x < 82.6; x += 0.5) {
+      addDecorBox(x, deckTopY + 0.004, 52, 0.03, 0.012, 3.7, darkWoodMat);
+    }
+    // Lantern posts at the end of the pier
+    for (const lz of [50.3, 53.7]) {
+      addDecorBox(70.55, deckTopY + 0.85, lz, 0.14, 1.7, 0.14, darkWoodMat);
+      addDecorBox(70.55, deckTopY + 1.62, lz + (lz < 52 ? 0.16 : -0.16), 0.08, 0.08, 0.36, ironMat);
+      addDecorBox(70.55, deckTopY + 1.45, lz + (lz < 52 ? 0.3 : -0.3), 0.2, 0.28, 0.2, lanternMat);
+      addDecorBox(70.55, deckTopY + 1.62, lz + (lz < 52 ? 0.3 : -0.3), 0.26, 0.05, 0.26, ironMat);
+    }
+    // Moored rowboat beside the pier
+    {
+      const bxc = 74.2;
+      const bzc = 55.15;
+      const by = 0.02;
+      addDecorBox(bxc, by, bzc, 2.6, 0.1, 0.78, darkWoodMat); // bottom
+      for (const sz of [-1, 1]) {
+        addDecorBox(bxc - 0.1, by + 0.2, bzc + sz * 0.44, 2.4, 0.36, 0.07, woodMat, sz * 0.28, 0, 0);
+        addDecorBox(bxc + 1.36, by + 0.22, bzc + sz * 0.24, 0.62, 0.36, 0.07, woodMat, sz * 0.28, -sz * 0.62, 0); // bow
+      }
+      addDecorBox(bxc - 1.32, by + 0.2, bzc, 0.08, 0.38, 0.92, woodMat); // transom
+      for (const sxp of [-0.55, 0.45]) addDecorBox(bxc + sxp, by + 0.3, bzc, 0.32, 0.05, 0.84, darkWoodMat); // seats
+      addDecorBox(bxc - 0.2, by + 0.43, bzc + 0.44, 1.9, 0.05, 0.06, darkWoodMat); // gunwale
+      addDecorBox(bxc - 0.2, by + 0.43, bzc - 0.44, 1.9, 0.05, 0.06, darkWoodMat);
+      addDecorBox(bxc + 0.1, by + 0.36, bzc + 0.15, 1.8, 0.04, 0.08, woodMat, 0, 0.12, 0.1); // oar
+    }
   }
 
   // --------------------------------------------------------------------------
@@ -4950,6 +5346,129 @@ vec3 rockPerturbNormal(vec3 surfPos, vec3 surfNorm, float bumpH, float bumpScale
     this.rootGroup.add(trunks, canopies);
     this.shootables.push(trunks);
     this.disposables.push(trunkGeo, canopyGeo, trunkMat, canopyMat, trunks, canopies);
+  }
+
+  /**
+   * 512² top-down "tactical map" for the minimap and the full-screen map:
+   * terrain colours with hill shading, contour lines every 1.5 m, depth-tinted
+   * water, building footprints and bridges.
+   */
+  private buildTacticalMap(): void {
+    const S = 512;
+    const out = this.minimapSplatCanvas;
+    out.width = S;
+    out.height = S;
+    const ctx = out.getContext('2d')!;
+    if (this.terrainSplatCanvas) {
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(this.terrainSplatCanvas, 0, 0, S, S);
+    } else {
+      ctx.fillStyle = '#4b5a3a';
+      ctx.fillRect(0, 0, S, S);
+    }
+    const img = ctx.getImageData(0, 0, S, S);
+    const d = img.data;
+    const toWorld = (i: number) => -CONFIG.HALF_SIZE + ((i + 0.5) / S) * CONFIG.MAP_SIZE;
+    const heights = new Float32Array(S * S);
+    for (let y = 0; y < S; y++) {
+      const wz = toWorld(y);
+      for (let x = 0; x < S; x++) heights[y * S + x] = this.getHeightAt(toWorld(x), wz);
+    }
+    const cell = CONFIG.MAP_SIZE / S;
+    // Light from the north-west, as on printed relief maps
+    const lx = -0.55;
+    const ly = 0.68;
+    const lz = -0.48;
+    for (let y = 0; y < S; y++) {
+      for (let x = 0; x < S; x++) {
+        const i = y * S + x;
+        const h = heights[i];
+        const k = i * 4;
+        let r = d[k];
+        let g = d[k + 1];
+        let b = d[k + 2];
+        if (h < CONFIG.WATER_LEVEL) {
+          const depth = Math.min(1, (CONFIG.WATER_LEVEL - h) / 2.6);
+          r = 92 - depth * 52;
+          g = 142 - depth * 58;
+          b = 160 - depth * 46;
+        } else {
+          // Desaturate slightly for a printed-map look, then hill shade
+          const l = 0.3 * r + 0.59 * g + 0.11 * b;
+          r = r * 0.8 + l * 0.2;
+          g = g * 0.8 + l * 0.2;
+          b = b * 0.8 + l * 0.2;
+          const hx = heights[i + (x < S - 1 ? 1 : 0)] - heights[i - (x > 0 ? 1 : 0)];
+          const hz = heights[i + (y < S - 1 ? S : 0)] - heights[i - (y > 0 ? S : 0)];
+          const nx = -hx / (2 * cell);
+          const nz = -hz / (2 * cell);
+          const nl = Math.hypot(nx, 1, nz);
+          const shade = Math.max(0.5, Math.min(1.3, 0.55 + ((nx * lx + ly + nz * lz) / nl) * 0.85));
+          r *= shade;
+          g *= shade;
+          b *= shade;
+          // Contours every 1.5 m (every 5th one stronger)
+          const band = Math.floor(h / 1.5);
+          const right = x < S - 1 ? Math.floor(heights[i + 1] / 1.5) : band;
+          const down = y < S - 1 ? Math.floor(heights[i + S] / 1.5) : band;
+          if (band !== right || band !== down) {
+            const strong = Math.max(band, right, down) % 5 === 0;
+            const f = strong ? 0.62 : 0.82;
+            r *= f;
+            g *= f;
+            b *= f;
+          }
+        }
+        // Shoreline
+        if (h >= CONFIG.WATER_LEVEL && h < CONFIG.WATER_LEVEL + 0.12) {
+          r = r * 0.6 + 225 * 0.4;
+          g = g * 0.6 + 215 * 0.4;
+          b = b * 0.6 + 180 * 0.4;
+        }
+        d[k] = Math.max(0, Math.min(255, r));
+        d[k + 1] = Math.max(0, Math.min(255, g));
+        d[k + 2] = Math.max(0, Math.min(255, b));
+        d[k + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+
+    const px = (w: number) => ((w + CONFIG.HALF_SIZE) / CONFIG.MAP_SIZE) * S;
+    const scale = S / CONFIG.MAP_SIZE;
+
+    // Building footprints (walls, huts, towers, docks): tall or walk-on static boxes
+    ctx.fillStyle = 'rgba(46, 42, 38, 0.92)';
+    ctx.strokeStyle = 'rgba(235, 228, 210, 0.55)';
+    ctx.lineWidth = 1;
+    for (const c of this.allColliders) {
+      if (c.type !== 'aabb' || c.isRamp) continue;
+      const w = c.w;
+      const dd = c.d;
+      const height = c.maxY - c.minY;
+      if (w * dd < 0.6 || height < 0.8) continue;
+      if (w < 2.6 && dd < 2.6 && c.walkableTop) continue; // crates
+      ctx.save();
+      ctx.translate(px(c.cx), px(c.cz));
+      if (c.yaw) ctx.rotate(-c.yaw);
+      ctx.fillRect((-w / 2) * scale, (-dd / 2) * scale, w * scale, dd * scale);
+      ctx.strokeRect((-w / 2) * scale, (-dd / 2) * scale, w * scale, dd * scale);
+      ctx.restore();
+    }
+
+    // Bridges
+    for (const b of BRIDGE_LOCATIONS) {
+      const mw = b.deckW * scale;
+      const ml = (b.spanLen + b.rampLen * 1.4) * scale;
+      ctx.save();
+      ctx.translate(px(b.cx), px(b.cz));
+      ctx.rotate(-b.yaw);
+      ctx.fillStyle = '#b48a55';
+      ctx.fillRect(-mw / 2, -ml / 2, mw, ml);
+      ctx.strokeStyle = '#3b2814';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(-mw / 2, -ml / 2, mw, ml);
+      ctx.restore();
+    }
   }
 
   /** The sky dome mesh (used to bake the sky environment map). */
