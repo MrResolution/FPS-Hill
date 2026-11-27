@@ -9,6 +9,7 @@ export interface GameSettings {
   sensitivity: number; // 0.2 .. 3
   adsSensitivity: number; // 0.3 .. 1.5 (multiplier while aiming)
   invertY: boolean;
+  aimAssist: boolean;
   fov: number; // 60 .. 105
   quality: QualityPreset | 'AUTO';
   masterVolume: number; // 0 .. 1
@@ -22,6 +23,7 @@ export const DEFAULT_SETTINGS: GameSettings = {
   sensitivity: 1,
   adsSensitivity: 1,
   invertY: false,
+  aimAssist: true,
   fov: 75,
   quality: 'AUTO',
   masterVolume: 0.85,

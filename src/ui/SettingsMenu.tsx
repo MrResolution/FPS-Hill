@@ -108,6 +108,9 @@ export function SettingsMenu({
               <SettingRow label="Invert vertical look">
                 <Toggle value={settings.invertY} onChange={(v) => set('invertY', v)} />
               </SettingRow>
+              <SettingRow label="Aim assist" hint="Target slowdown, ADS snap and gentle tracking">
+                <Toggle value={settings.aimAssist} onChange={(v) => set('aimAssist', v)} />
+              </SettingRow>
               <SettingRow label="Field of view" hint="Horizontal view width at 1× zoom">
                 <Slider value={settings.fov} min={60} max={105} step={1} onChange={(v) => set('fov', v)} format={(v) => `${v}°`} />
               </SettingRow>

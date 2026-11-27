@@ -2884,6 +2884,8 @@ export class FpsGameEngine {
   private lastAttackerRole: string | null = null;
   /** Field of view at 1x (no scope), from settings */
   private baseFov = 75;
+  public aimAssist = true;
+  private adsSnapTimer = 0;
 
   /** Loading screen stays until the map exists and assets loaded (25 s cap for slow networks). */
   private isLoadingScreen(): boolean {
@@ -2902,6 +2904,7 @@ export class FpsGameEngine {
     sensitivity: number;
     adsSensitivity: number;
     invertY: boolean;
+    aimAssist?: boolean;
     fov: number;
     masterVolume: number;
     ambienceVolume: number;
@@ -2910,6 +2913,10 @@ export class FpsGameEngine {
     this.player.sensitivityMul = s.sensitivity;
     this.player.adsSensitivityMul = s.adsSensitivity;
     this.player.invertY = s.invertY;
+    if (typeof s.aimAssist === 'boolean') {
+      this.aimAssist = s.aimAssist;
+      if (!s.aimAssist) this.adsSnapTimer = 0;
+    }
     this.baseFov = THREE.MathUtils.clamp(s.fov, 60, 105);
     this.player.baseFov = this.baseFov;
     this.audio.setVolumes(s.masterVolume, s.ambienceVolume);
@@ -4145,7 +4152,65 @@ export class FpsGameEngine {
   }
 
   private syncScopeState(): void {
-    this.weapon.setAds(this.isRmbDown || this.isGamepadAdsDown || this.isScopeToggled);
+    const wasAds = this.weapon.isAds;
+    const nextAds = this.isRmbDown || this.isGamepadAdsDown || this.isScopeToggled;
+    this.weapon.setAds(nextAds);
+    if (!wasAds && nextAds && this.aimAssist) {
+      this.adsSnapTimer = 0.14;
+    } else if (!nextAds) {
+      this.adsSnapTimer = 0;
+    }
+  }
+
+  private findAimAssistTarget(coneCos: number): { yawDiff: number; pitchDiff: number; dist: number; dot: number } | null {
+    const px = this.player.position.x;
+    const py = this.player.position.y;
+    const pz = this.player.position.z;
+    const lookDirX = -Math.sin(this.player.yaw) * Math.cos(this.player.pitch);
+    const lookDirY = Math.sin(this.player.pitch);
+    const lookDirZ = -Math.cos(this.player.yaw) * Math.cos(this.player.pitch);
+
+    let bestDot = coneCos;
+    let best: { yawDiff: number; pitchDiff: number; dist: number; dot: number } | null = null;
+
+    for (let i = 0; i < this.enemies.length; i++) {
+      const e = this.enemies[i];
+      if (e.state !== 'CHASING') continue;
+      const dx = e.group.position.x - px;
+      const dy = e.group.position.y + 1.2 - py;
+      const dz = e.group.position.z - pz;
+      const dist = Math.hypot(dx, dy, dz);
+      if (dist < 1.5 || dist > 75) continue;
+
+      const dot = (dx * lookDirX + dy * lookDirY + dz * lookDirZ) / dist;
+      if (dot <= bestDot) continue;
+
+      if (this.map) {
+        let blocked = false;
+        for (let s = 1; s <= 4; s++) {
+          const t = s / 5;
+          const sy = py + dy * t;
+          const terrainY = this.map.getHeightAt(px + dx * t, pz + dz * t);
+          if (sy < terrainY + 0.1) {
+            blocked = true;
+            break;
+          }
+        }
+        if (blocked) continue;
+      }
+
+      const targetYaw = Math.atan2(-dx, -dz);
+      let yawDiff = targetYaw - this.player.yaw;
+      while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
+      while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
+      const targetPitch = Math.asin(THREE.MathUtils.clamp(dy / dist, -0.95, 0.95));
+      const pitchDiff = targetPitch - this.player.pitch;
+
+      bestDot = dot;
+      best = { yawDiff, pitchDiff, dist, dot };
+    }
+
+    return best;
   }
 
   private clearScopeInput(): void {
@@ -4332,36 +4397,16 @@ export class FpsGameEngine {
           this.weapon.adsBlend
         );
 
-        // Check if an active enemy is inside the aim-assist slowdown cone
         let assistSlowdown = 1.0;
         let assistYawDelta = 0;
         let assistPitchDelta = 0;
-        const lookDirX = -Math.sin(this.player.yaw) * Math.cos(this.player.pitch);
-        const lookDirY = Math.sin(this.player.pitch);
-        const lookDirZ = -Math.cos(this.player.yaw) * Math.cos(this.player.pitch);
-        const coneCos = this.weapon.adsBlend > 0.3 ? 0.994 : 0.988;
-
-        for (let i = 0; i < this.enemies.length; i++) {
-          const e = this.enemies[i];
-          if (e.state !== 'CHASING') continue;
-          const dx = e.group.position.x - this.player.position.x;
-          const dy = e.group.position.y + 1.15 - this.player.position.y;
-          const dz = e.group.position.z - this.player.position.z;
-          const dist = Math.hypot(dx, dy, dz);
-          if (dist < 1.5 || dist > 68) continue;
-
-          const dot = (dx * lookDirX + dy * lookDirY + dz * lookDirZ) / dist;
-          if (dot > coneCos) {
-            assistSlowdown = 0.62;
-            const targetYaw = Math.atan2(-dx, -dz);
-            let yawDiff = targetYaw - this.player.yaw;
-            while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
-            while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
-            const targetPitch = Math.asin(THREE.MathUtils.clamp(dy / dist, -0.95, 0.95));
-            const pitchDiff = targetPitch - this.player.pitch;
-            assistYawDelta = yawDiff * 1.65 * dt;
-            assistPitchDelta = pitchDiff * 1.15 * dt;
-            break;
+        if (this.aimAssist) {
+          const coneCos = this.weapon.adsBlend > 0.3 ? 0.994 : 0.988;
+          const target = this.findAimAssistTarget(coneCos);
+          if (target) {
+            assistSlowdown = 0.58;
+            assistYawDelta = target.yawDiff * 1.9 * dt;
+            assistPitchDelta = target.pitchDiff * 1.35 * dt;
           }
         }
 
@@ -4723,6 +4768,33 @@ export class FpsGameEngine {
       this.player.isSprinting,
       this.player.isGrounded
     );
+
+    if (this.aimAssist) {
+      const maxPitch = Math.PI / 2 - 0.08;
+      if (this.adsSnapTimer > 0 && this.weapon.isAds) {
+        const snapTarget = this.findAimAssistTarget(0.965);
+        if (snapTarget) {
+          const factor = Math.min(1, 14 * dt);
+          this.player.yaw += snapTarget.yawDiff * factor;
+          this.player.pitch = THREE.MathUtils.clamp(
+            this.player.pitch + snapTarget.pitchDiff * factor,
+            -maxPitch,
+            maxPitch
+          );
+        }
+        this.adsSnapTimer = Math.max(0, this.adsSnapTimer - dt);
+      } else if (this.weapon.isAds || this.isMouseDown || this.isGamepadFireDown) {
+        const trackTarget = this.findAimAssistTarget(this.weapon.isAds ? 0.995 : 0.99);
+        if (trackTarget) {
+          this.player.yaw += trackTarget.yawDiff * Math.min(1, 1.15 * dt);
+          this.player.pitch = THREE.MathUtils.clamp(
+            this.player.pitch + trackTarget.pitchDiff * Math.min(1, 0.95 * dt),
+            -maxPitch,
+            maxPitch
+          );
+        }
+      }
+    }
 
     // Optical variable magnification zoom when scoping through the ACR EOTech sight (2.0x / 3.0x / 4.0x)
     const baseHalfTan = Math.tan(THREE.MathUtils.degToRad(this.baseFov * 0.5));
