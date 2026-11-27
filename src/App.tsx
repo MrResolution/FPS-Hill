@@ -91,6 +91,7 @@ export default function App() {
   // Live RAF telemetry loop for controller diagnostics and modal button navigation
   useEffect(() => {
     let animId: number;
+    let prevA = false;
     let prevB = false;
     let prevBack = false;
     let prevStart = false;
@@ -103,6 +104,7 @@ export default function App() {
         }
 
         if (showSettingsModal || showAtlasModal) {
+          const isA = telem.buttons.a;
           const isB = telem.buttons.b;
           const isBack = telem.buttons.back;
           const isStart = telem.buttons.start;
@@ -114,13 +116,15 @@ export default function App() {
             if (hud.state === 'PAUSED' || hud.state === 'PLAYING') {
               engineRef.current.resumeGame();
             }
-          } else if (showSettingsModal && isStart && !prevStart) {
+          } else if (showSettingsModal && ((isStart && !prevStart) || (isA && !prevA))) {
+            // "Done / Resume (A / Start)"
             setShowSettingsModal(false);
             if (hud.state === 'PAUSED' || hud.state === 'PLAYING') {
               engineRef.current.resumeGame();
             }
           }
 
+          prevA = isA;
           prevB = isB;
           prevBack = isBack;
           prevStart = isStart;
@@ -132,6 +136,21 @@ export default function App() {
     animId = requestAnimationFrame(pollLoop);
     return () => cancelAnimationFrame(animId);
   }, [showSettingsModal, showAtlasModal, hud.state]);
+
+  // Esc closes Settings / Atlas, as their "Close (Esc / B)" labels promise. A
+  // match stays paused so the player resumes from the pause menu with a click,
+  // which browsers require to re-grant pointer lock (Esc doesn't count).
+  useEffect(() => {
+    if (!showSettingsModal && !showAtlasModal) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      setShowSettingsModal(false);
+      setShowAtlasModal(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [showSettingsModal, showAtlasModal]);
 
   const handleTestRumble = async () => {
     if (!engineRef.current) return;
@@ -154,6 +173,8 @@ export default function App() {
       setHud(snapshot);
     });
     engineRef.current = engine;
+    // Dev only: expose the engine for console profiling (stripped from production builds)
+    if (import.meta.env.DEV) (window as unknown as { __engine: FpsGameEngine }).__engine = engine;
 
     return () => {
       engine.dispose();
@@ -1286,7 +1307,7 @@ export default function App() {
                 className="py-2.5 px-6 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs rounded-lg flex items-center gap-1.5 cursor-pointer"
               >
                 <Play className="w-4 h-4 fill-current" />
-                {hud.state === 'START'
+                {hud.state === 'START' || hud.state === 'GAMEOVER'
                   ? hud.gamepadConnected
                     ? 'Done (A / Start)'
                     : 'Done'

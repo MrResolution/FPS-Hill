@@ -175,7 +175,10 @@ export const CONFIG = {
   AMMO_PADS: [
     { x: -30, z: 30, label: 'River Bridge' },
     { x: 42, z: 20, label: 'East Road Midpoint' },
-    { x: 4.5, z: -1.5, label: 'Watchtower Base' },
+    // Must stay clear of the 2nd-floor platform (x 1.8..5.4, z -5.4..-1.8) and
+    // the ramp (x 2.75..4.45, z -2.1..2.1), each with a 0.35 m margin.
+    // Otherwise the support-height lookup lifts the box up onto the platform.
+    { x: 5.2, z: -0.8, label: 'Watchtower Base' },
     { x: -60, z: 60, label: 'Southwest Meadow' },
   ],
   QUALITY: {
@@ -387,6 +390,16 @@ const _flowDummy = new THREE.Object3D();
 export class MossyHollowMap {
   public readonly seed: number;
   public readonly heights: Float32Array;
+  private cachedMaxHeight = NaN;
+  /** Highest terrain point (computed once, used to end upward ray-marches early). */
+  public get maxTerrainHeight(): number {
+    if (Number.isNaN(this.cachedMaxHeight)) {
+      let m = -Infinity;
+      for (let i = 0; i < this.heights.length; i++) if (this.heights[i] > m) m = this.heights[i];
+      this.cachedMaxHeight = m;
+    }
+    return this.cachedMaxHeight;
+  }
   public readonly slopes: Float32Array;
   public readonly normals: Float32Array;
   public readonly biomes: Uint8Array;
@@ -407,6 +420,7 @@ export class MossyHollowMap {
   public minimapSplatCanvas: HTMLCanvasElement;
 
   public waterMesh!: THREE.Mesh;
+  public terrainMesh!: THREE.Mesh;
   private skyDome!: THREE.Mesh;
   private fogBarrierGroup = new THREE.Group();
   private currentQuality: QualityPreset = 'HIGH';
@@ -424,6 +438,17 @@ export class MossyHollowMap {
   private cloudGroup = new THREE.Group();
   private grassInstanced!: THREE.InstancedMesh;
   private grassOffsets: { dx: number; dz: number; rot: number; scale: number }[] = [];
+  /** Per-patch tint, kept so visible patches can be packed to the front of the instance buffer. */
+  private grassColors: THREE.Color[] = [];
+  /** How many patches the current quality preset asks for (the instance count is the visible subset). */
+  private grassTargetCount = 0;
+  /**
+   * Lazily-filled per-cell grass factor on the 512² grass grid: 0 where grass is
+   * forbidden (road, structures, water, rock, wrong biome, steep), otherwise the
+   * road-verge × vegetation-density scale. NaN = not computed yet. Saves the
+   * road-distance/biome/slope work on every grass rebuild.
+   */
+  private grassCellFactor = new Float32Array(512 * 512).fill(NaN);
   private readonly grassGridRes = 512;
   private grassObjDist = new Float32Array(512 * 512).fill(10.0);
   private grassPushX = new Float32Array(512 * 512);
@@ -485,7 +510,9 @@ export class MossyHollowMap {
     this.buildSkyAndAtmosphere(isSoftwareGl);
     this.buildTerrainMesh(isSoftwareGl);
     this.buildWaterMesh();
+    const childrenBeforeStructures = new Set(this.rootGroup.children);
     this.buildStructures(isSoftwareGl);
+    this.mergeStaticMeshes(this.rootGroup.children.filter((c) => !childrenBeforeStructures.has(c)));
     this.buildVegetationInstances(quality, isSoftwareGl);
     this.buildCrates(isSoftwareGl);
     this.buildGrassObstacleField();
@@ -744,6 +771,38 @@ export class MossyHollowMap {
     const h0 = h00 * (1 - fx) + h10 * fx;
     const h1 = h01 * (1 - fx) + h11 * fx;
     return h0 * (1 - fz) + h1 * fz;
+  }
+
+  /**
+   * Distance along a ray to the terrain surface, or -1 if it isn't hit within
+   * maxDist. Marches the heightfield in 0.5 m steps (about half a grid cell),
+   * then refines by bisection: microseconds instead of testing ~130k triangles.
+   */
+  public intersectTerrain(origin: THREE.Vector3, dir: THREE.Vector3, maxDist: number): number {
+    const step = 0.5;
+    let prevT = 0;
+    if (origin.y <= this.getHeightAt(origin.x, origin.z)) return 0;
+    for (let t = step; t <= maxDist; t += step) {
+      const x = origin.x + dir.x * t;
+      const y = origin.y + dir.y * t;
+      const z = origin.z + dir.z * t;
+      if (Math.abs(x) > CONFIG.HALF_SIZE || Math.abs(z) > CONFIG.HALF_SIZE) return -1;
+      if (y <= this.getHeightAt(x, z)) {
+        let lo = prevT;
+        let hi = t;
+        for (let k = 0; k < 10; k++) {
+          const mid = (lo + hi) * 0.5;
+          const my = origin.y + dir.y * mid;
+          if (my <= this.getHeightAt(origin.x + dir.x * mid, origin.z + dir.z * mid)) hi = mid;
+          else lo = mid;
+        }
+        return hi;
+      }
+      // Ray climbing away above the highest possible terrain: no hit.
+      if (dir.y > 0 && y > this.maxTerrainHeight + 1) return -1;
+      prevT = t;
+    }
+    return -1;
   }
 
   public getNormalAt(x: number, z: number, target = new THREE.Vector3()): THREE.Vector3 {
@@ -1238,6 +1297,7 @@ export class MossyHollowMap {
     terrainMesh.receiveShadow = !isSoftwareGl;
     terrainMesh.castShadow = false;
     this.rootGroup.add(terrainMesh);
+    this.terrainMesh = terrainMesh;
     this.shootables.push(terrainMesh);
   }
 
@@ -1714,7 +1774,7 @@ export class MossyHollowMap {
 
           // Directional golden-hour horizon band glow toward the sun azimuth
           float horizBand = pow(1.0 - elev, 3.2);
-          float sunAzimuth = pow(clamp(dot(normalize(vec3(dir.x, 0.0, dir.z)), normalize(vec3(sunDir.x, 0.0, sunDir.z))), 0.0, 1.0), 2.2);
+          float sunAzimuth = pow(clamp(dot(normalize(vec3(dir.x, 0.0, dir.z) + vec3(1e-5, 0.0, 0.0)), normalize(vec3(sunDir.x, 0.0, sunDir.z))), 0.0, 1.0), 2.2); // +1e-5: no NaN at the zenith
           skyCol += vec3(0.32, 0.16, 0.04) * horizBand * (0.35 + 0.65 * sunAzimuth);
 
           // High-altitude sunlit golden cirrus cloud wisps projected smoothly on the upper dome
@@ -2486,6 +2546,17 @@ export class MossyHollowMap {
       })
       .catch((err) => {
         console.error('Failed to load Shapespark plant assets:', err);
+        if (this.isDisposed) return;
+        // Tree colliders were registered synchronously above. Without a visible
+        // stand-in, a failed load would leave hundreds of invisible walls.
+        this.spawnFallbackTrees(
+          [...pineBuckets.values()].flat(),
+          { castShadow: !isSoftwareGl, trunkHeight: 7.2, trunkRadius: 0.36, canopyRadius: 1.6, canopyHeight: 5.0, canopyBase: 2.0, color: 0x2f4a2a }
+        );
+        this.spawnFallbackTrees(
+          [...oakBuckets.values()].flat(),
+          { castShadow: !isSoftwareGl, trunkHeight: 6.4, trunkRadius: 0.38, canopyRadius: 2.2, canopyHeight: 3.6, canopyBase: 2.8, color: 0x3d5a2e }
+        );
       });
 
     // ========================================================================
@@ -2984,7 +3055,8 @@ vec3 rockPerturbNormal(vec3 surfPos, vec3 surfNorm, float bumpH, float bumpScale
       const twist = (gBladeRand() - 0.5) * 0.55;
 
       // 4-segment vertical strip bent into a graceful arch and tapered to a botanical point
-      const bladeGeo = new THREE.PlaneGeometry(bladeW, bladeH, 1, 4).toNonIndexed();
+      // 3 segments (was 4): grass is vertex-bound, and the arch still reads smoothly.
+      const bladeGeo = new THREE.PlaneGeometry(bladeW, bladeH, 1, 3).toNonIndexed();
       const pos = bladeGeo.attributes.position;
       for (let vi = 0; vi < pos.count; vi++) {
         const yNorm = clamp((pos.getY(vi) + bladeH * 0.5) / bladeH, 0, 1); // 0 at root .. 1 at tip
@@ -3085,6 +3157,7 @@ vec3 rockPerturbNormal(vec3 surfPos, vec3 surfNorm, float bumpH, float bumpScale
     const grassCount = CONFIG.QUALITY[quality].grassCount;
     this.grassInstanced = new THREE.InstancedMesh(grassGeo, grassMat, CONFIG.GRASS_COUNT);
     this.grassInstanced.count = grassCount;
+    this.grassTargetCount = grassCount;
     this.grassInstanced.frustumCulled = false;
 
     for (let i = 0; i < CONFIG.GRASS_COUNT; i++) {
@@ -3100,6 +3173,7 @@ vec3 rockPerturbNormal(vec3 surfPos, vec3 surfNorm, float bumpH, float bumpScale
       // Subtle natural variation around white so linear bladeGrad controls the exact botanical green
       color.setHSL(0.28 + (rand() - 0.5) * 0.04, 0.18, 0.88 + (rand() - 0.5) * 0.14);
       this.grassInstanced.setColorAt(i, color);
+      this.grassColors.push(color.clone());
     }
     this.rootGroup.add(this.grassInstanced);
     this.updateGrassAroundPlayer(CONFIG.PLAYER_SPAWN.x, CONFIG.PLAYER_SPAWN.z);
@@ -3112,7 +3186,7 @@ vec3 rockPerturbNormal(vec3 surfPos, vec3 surfNorm, float bumpH, float bumpScale
     this.windUniforms.uFogBarrierDist.value = preset.vegDrawDist;
     this.fogBarrierGroup.scale.set(preset.vegDrawDist, 1, preset.vegDrawDist);
     if (this.grassInstanced) {
-      this.grassInstanced.count = preset.grassCount;
+      this.grassTargetCount = preset.grassCount;
       this.lastGrassCenterX = 9999;
     }
     this.lastCullCenterX = 9999;
@@ -3157,6 +3231,10 @@ vec3 rockPerturbNormal(vec3 surfPos, vec3 surfNorm, float bumpH, float bumpScale
         const inst = set.meshes[m];
         inst.count = activeCount;
         inst.instanceMatrix.needsUpdate = true;
+        // InstancedMesh.raycast caches its bounding sphere on first use. After
+        // repacking, instances now in range can fall outside that cached sphere,
+        // and bullets pass straight through them. Drop it so it is recomputed.
+        inst.boundingSphere = null;
       }
       if (set.coloredMeshes) {
         for (let c = 0; c < set.coloredMeshes.length; c++) {
@@ -3313,27 +3391,67 @@ vec3 rockPerturbNormal(vec3 surfPos, vec3 surfNorm, float bumpH, float bumpScale
     }
   }
 
+  /** Static grass factor for one grid cell: 0 = no grass, else road-verge × density scale. */
+  private computeGrassCellFactor(wx: number, wz: number): number {
+    const h = this.getHeightAt(wx, wz);
+    if (h < 0.85 || h > 8.8) return 0;
+    if (this.getSlopeAt(wx, wz) > 28) return 0;
+    const bio = this.getBiomeAt(wx, wz).id;
+    if (bio !== 2 && bio !== 3) return 0;
+    // Strictly forbid grass inside Outpost, Bridges, Dock, or Huts
+    if (
+      Math.hypot(wx, wz) < 8.8 || // Ruined Outpost courtyard
+      BRIDGE_LOCATIONS.some((b) => isPointInBridge(wx, wz, b, 1.8, 1.5)) || // River Bridges & ramps
+      Math.hypot(wx - 78, wz - 52) < 9.5 || // Southeast Lake Port
+      Math.hypot(wx - -70, wz - -30) < 4.2 || // West Stone Hut
+      Math.hypot(wx - 70, wz - 70) < 4.2 || // SE Stone Hut
+      Math.hypot(wx - 30, wz - -60) < 4.2 // North Forest Hut
+    ) {
+      return 0;
+    }
+    const dRoad = distToPolyline(wx, wz, ROAD_POLYLINE);
+    if (dRoad < 3.8) return 0;
+    // Smoothly taper grass height along the road verge (from dRoad = 3.8m to 5.4m)
+    const roadVerge = smoothstep(3.8, 5.4, dRoad);
+    const vegBoost = 0.82 + this.getVegDensityAt(wx, wz) * 0.45;
+    return roadVerge * vegBoost;
+  }
+
   public updateGrassAroundPlayer(px: number, pz: number): void {
     if (!this.grassInstanced) return;
     if (Math.hypot(px - this.lastGrassCenterX, pz - this.lastGrassCenterZ) < 2.0) return;
     this.lastGrassCenterX = px;
     this.lastGrassCenterZ = pz;
 
-    const count = this.grassInstanced.count;
+    const count = this.grassTargetCount;
     const R = CONFIG.GRASS_RADIUS;
     const span = R * 2;
     const G = this.grassGridRes;
     const half = CONFIG.HALF_SIZE;
     const invCell = G / CONFIG.MAP_SIZE;
+    const cellSize = CONFIG.MAP_SIZE / G;
     const distArr = this.grassObjDist;
     const pushXArr = this.grassPushX;
     const pushZArr = this.grassPushZ;
+    const cellFactor = this.grassCellFactor;
+
+    // Only visible patches are written, packed at the front of the buffer, and
+    // the instance count is set to how many there are. Culled patches used to
+    // be scaled to ~0 but were still drawn (all 18k × 576 vertices per frame).
+    let visible = 0;
 
     for (let i = 0; i < count; i++) {
       const off = this.grassOffsets[i];
       // Wrap grass position seamlessly within [px - R, px + R]
       const wx = px + ((((off.dx - px) % span) + span + R) % span - R);
       const wz = pz + ((((off.dz - pz) % span) + span + R) % span - R);
+
+      // Distance LOD: full density within 14 m, thinning to ~1/3 at the edge of
+      // the grass radius (where haze hides it). Kept far patches grow a little to
+      // keep coverage. Golden-ratio hash per patch: stable, evenly spread.
+      const distFromPlayer = Math.hypot(wx - px, wz - pz);
+      const farT = smoothstep(14.0, R, distFromPlayer);
+      if ((i * 0.6180339887) % 1 > 1 - 0.66 * farT) continue;
 
       // O(1) bilinear lookup against rocks, crates, walls, trees, huts, docks & pickup pads
       const fx = (wx + half) * invCell - 0.5;
@@ -3352,79 +3470,59 @@ vec3 rockPerturbNormal(vec3 surfPos, vec3 surfNorm, float bumpH, float bumpScale
       const objDist = dTop + (dBot - dTop) * tz;
 
       // Hard cull grass inside any rock or world object
-      if (objDist <= 0.0) {
-        this.grassDummy.scale.setScalar(0.0001);
-        this.grassDummy.updateMatrix();
-        this.grassInstanced.setMatrixAt(i, this.grassDummy.matrix);
-        continue;
+      if (objDist <= 0.0) continue;
+
+      // Static per-cell factor (road verge, structures, water, rock, biome,
+      // slope, density), computed on first visit to the cell.
+      const cgx = clamp(Math.floor(fx + 0.5), 0, G - 1);
+      const cgz = clamp(Math.floor(fz + 0.5), 0, G - 1);
+      const cellIdx = cgz * G + cgx;
+      let factor = cellFactor[cellIdx];
+      if (Number.isNaN(factor)) {
+        factor = this.computeGrassCellFactor(-half + (cgx + 0.5) * cellSize, -half + (cgz + 0.5) * cellSize);
+        cellFactor[cellIdx] = factor;
       }
+      if (factor <= 0) continue;
 
       const h = this.getHeightAt(wx, wz);
-      const slope = this.getSlopeAt(wx, wz);
-      const bio = this.getBiomeAt(wx, wz).id;
-      const dRoad = distToPolyline(wx, wz, ROAD_POLYLINE);
+      const edgeFade = (1.0 - smoothstep(R - 8.0, R, distFromPlayer)) * (1 + 0.3 * farT);
 
-      // Strictly forbid grass on the Dirt Road, Water/Sand, Rock/Highlands, and inside Outpost, Bridges, Dock, or Huts
-      const inStructureOrPad =
-        Math.hypot(wx, wz) < 8.8 || // Ruined Outpost courtyard
-        BRIDGE_LOCATIONS.some((b) => isPointInBridge(wx, wz, b, 1.8, 1.5)) || // River Bridges & ramps
-        Math.hypot(wx - 78, wz - 52) < 9.5 || // Southeast Lake Port
-        Math.hypot(wx - -70, wz - -30) < 4.2 || // West Stone Hut
-        Math.hypot(wx - 70, wz - 70) < 4.2 || // SE Stone Hut
-        Math.hypot(wx - 30, wz - -60) < 4.2; // North Forest Hut
+      // Organic grass reaction right around rock & object perimeters (0m .. 0.95m):
+      // gently shortens and parts/leans blades outward away from the rock or wall
+      const reactT = objDist < 0.95 ? 1.0 - smoothstep(0.0, 0.95, objDist) : 0.0;
+      const objHeightTaper = lerp(1.0, 0.56, reactT);
+      const finalScale = off.scale * factor * edgeFade * objHeightTaper;
+      if (finalScale < 0.15) continue;
 
-      if (
-        dRoad < 3.8 ||
-        inStructureOrPad ||
-        h < 0.85 ||
-        h > 8.8 ||
-        slope > 28 ||
-        (bio !== 2 && bio !== 3)
-      ) {
-        this.grassDummy.scale.setScalar(0.0001);
-      } else {
-        const distFromPlayer = Math.hypot(wx - px, wz - pz);
-        const edgeFade = 1.0 - smoothstep(R - 8.0, R, distFromPlayer);
-        // Smoothly taper grass height along the road verge (from dRoad = 3.8m to 5.4m)
-        const roadVerge = smoothstep(3.8, 5.4, dRoad);
-        const vegBoost = 0.82 + this.getVegDensityAt(wx, wz) * 0.45;
-
-        // Organic grass reaction right around rock & object perimeters (0m .. 0.95m):
-        // gently shortens and parts/leans blades outward away from the rock or wall
-        const reactT = objDist < 0.95 ? 1.0 - smoothstep(0.0, 0.95, objDist) : 0.0;
-        const objHeightTaper = lerp(1.0, 0.56, reactT);
-        const finalScale = off.scale * roadVerge * vegBoost * edgeFade * objHeightTaper;
-
-        if (finalScale < 0.15) {
-          this.grassDummy.scale.setScalar(0.0001);
+      this.grassDummy.position.set(wx, h - 0.03, wz);
+      if (reactT > 0.01) {
+        const pxt = pushXArr[i00] + (pushXArr[i10] - pushXArr[i00]) * tx;
+        const pxb = pushXArr[i01] + (pushXArr[i11] - pushXArr[i01]) * tx;
+        const pzt = pushZArr[i00] + (pushZArr[i10] - pushZArr[i00]) * tx;
+        const pzb = pushZArr[i01] + (pushZArr[i11] - pushZArr[i01]) * tx;
+        const pushX = pxt + (pxb - pxt) * tz;
+        const pushZ = pzt + (pzb - pzt) * tz;
+        const pushLen = Math.hypot(pushX, pushZ);
+        this.grassYawQ.setFromAxisAngle(this.grassUpAxis, off.rot);
+        if (pushLen > 0.05) {
+          // Tilt +Y outward toward (pushX, 0, pushZ) around axis = up x push = (pushZ, 0, -pushX)
+          this.grassLeanAxis.set(pushZ / pushLen, 0, -pushX / pushLen);
+          this.grassLeanQ.setFromAxisAngle(this.grassLeanAxis, reactT * 0.36);
+          this.grassDummy.quaternion.multiplyQuaternions(this.grassLeanQ, this.grassYawQ);
         } else {
-          this.grassDummy.position.set(wx, h - 0.03, wz);
-          if (reactT > 0.01) {
-            const pxt = pushXArr[i00] + (pushXArr[i10] - pushXArr[i00]) * tx;
-            const pxb = pushXArr[i01] + (pushXArr[i11] - pushXArr[i01]) * tx;
-            const pzt = pushZArr[i00] + (pushZArr[i10] - pushZArr[i00]) * tx;
-            const pzb = pushZArr[i01] + (pushZArr[i11] - pushZArr[i01]) * tx;
-            const pushX = pxt + (pxb - pxt) * tz;
-            const pushZ = pzt + (pzb - pzt) * tz;
-            const pushLen = Math.hypot(pushX, pushZ);
-            this.grassYawQ.setFromAxisAngle(this.grassUpAxis, off.rot);
-            if (pushLen > 0.05) {
-              // Tilt +Y outward toward (pushX, 0, pushZ) around axis = up x push = (pushZ, 0, -pushX)
-              this.grassLeanAxis.set(pushZ / pushLen, 0, -pushX / pushLen);
-              this.grassLeanQ.setFromAxisAngle(this.grassLeanAxis, reactT * 0.36);
-              this.grassDummy.quaternion.multiplyQuaternions(this.grassLeanQ, this.grassYawQ);
-            } else {
-              this.grassDummy.quaternion.copy(this.grassYawQ);
-            }
-          } else {
-            this.grassDummy.rotation.set(0, off.rot, 0);
-          }
-          this.grassDummy.scale.set(finalScale * 1.12, finalScale, finalScale * 1.12);
+          this.grassDummy.quaternion.copy(this.grassYawQ);
         }
+      } else {
+        this.grassDummy.rotation.set(0, off.rot, 0);
       }
+      this.grassDummy.scale.set(finalScale * 1.12, finalScale, finalScale * 1.12);
       this.grassDummy.updateMatrix();
-      this.grassInstanced.setMatrixAt(i, this.grassDummy.matrix);
+      this.grassInstanced.setMatrixAt(visible, this.grassDummy.matrix);
+      this.grassInstanced.setColorAt(visible, this.grassColors[i]);
+      visible++;
     }
+    this.grassInstanced.count = visible;
+    if (this.grassInstanced.instanceColor) this.grassInstanced.instanceColor.needsUpdate = true;
     this.grassInstanced.instanceMatrix.needsUpdate = true;
   }
 
@@ -4361,6 +4459,9 @@ vec3 rockPerturbNormal(vec3 surfPos, vec3 surfNorm, float bumpH, float bumpScale
       };
       specs.push(spec);
 
+      // Collide against the crate's real rotated footprint (w/d unrotated plus
+      // yaw). min/max stay as the axis-aligned bounds, used for the spatial
+      // hash. Before, the axis-aligned box stuck out up to ~0.45 m at 45°.
       this.addCollider({
         type: 'aabb',
         minX: cx - colW * 0.5,
@@ -4371,8 +4472,9 @@ vec3 rockPerturbNormal(vec3 surfPos, vec3 surfNorm, float bumpH, float bumpScale
         maxZ: cz + colD * 0.5,
         cx,
         cz,
-        w: colW,
-        d: colD,
+        w: wRaw * 0.94,
+        d: dRaw * 0.94,
+        yaw,
         walkableTop: true,
       });
 
@@ -4430,6 +4532,22 @@ vec3 rockPerturbNormal(vec3 surfPos, vec3 surfNorm, float bumpH, float bumpScale
       })
       .catch((err) => {
         console.error('Failed to load /models/Crate.fbx:', err);
+        if (this.isDisposed) return;
+        // Colliders already exist for every crate. Draw plain boxes so they
+        // aren't invisible walls.
+        const boxGeo = new THREE.BoxGeometry(CRATE_BASE_W, CRATE_BASE_H, CRATE_BASE_D);
+        boxGeo.translate(0, CRATE_BASE_H * 0.5, 0);
+        this.disposables.push(boxGeo);
+        for (const spec of specs) {
+          const mesh = new THREE.Mesh(boxGeo, crateMats[spec.matIdx]);
+          mesh.position.set(spec.x, spec.y, spec.z);
+          mesh.rotation.y = spec.yaw;
+          mesh.scale.set(spec.sx, spec.sy, spec.sz);
+          mesh.castShadow = !isSoftwareGl;
+          mesh.receiveShadow = !isSoftwareGl;
+          this.rootGroup.add(mesh);
+          this.shootables.push(mesh);
+        }
       });
   }
 
@@ -4706,6 +4824,137 @@ vec3 rockPerturbNormal(vec3 surfPos, vec3 surfNorm, float bumpH, float bumpScale
       c.position.x += dt * 1.4;
       if (c.position.x > 130) c.position.x = -130;
     }
+  }
+
+  /**
+   * Merge static meshes (outpost, bridges, huts, dock, barrels...) into one mesh
+   * per material + shadow setup. ~315 separate boxes become a handful of draw
+   * calls (in both the colour and the shadow pass). Raycasts still work on the
+   * merged triangles, and colliders are separate data, so gameplay is unchanged.
+   */
+  private mergeStaticMeshes(roots: THREE.Object3D[]): void {
+    this.rootGroup.updateMatrixWorld(true);
+    const buckets = new Map<
+      string,
+      { mat: THREE.Material; cast: boolean; receive: boolean; geos: THREE.BufferGeometry[] }
+    >();
+    const merged = new Set<THREE.Object3D>();
+    const originals = new Set<THREE.BufferGeometry>();
+
+    for (const root of roots) {
+      root.traverse((o) => {
+        const m = o as THREE.Mesh;
+        if (!m.isMesh || (m as THREE.InstancedMesh).isInstancedMesh) return;
+        if (Array.isArray(m.material) || !m.visible || m.userData.noMerge) return;
+        const g = m.geometry.index ? m.geometry.toNonIndexed() : m.geometry.clone();
+        g.applyMatrix4(m.matrixWorld);
+        if (!g.getAttribute('uv')) {
+          const n = g.getAttribute('position').count;
+          g.setAttribute('uv', new THREE.Float32BufferAttribute(new Float32Array(n * 2), 2));
+        }
+        for (const name of Object.keys(g.attributes)) {
+          if (name !== 'position' && name !== 'normal' && name !== 'uv') g.deleteAttribute(name);
+        }
+        g.clearGroups();
+        const mat = m.material as THREE.Material;
+        // Bucket by 40 m area too, so merged meshes stay small enough for
+        // frustum culling and cheap per-shot raycasts.
+        const cell = `${Math.floor(m.matrixWorld.elements[12] / 40)},${Math.floor(m.matrixWorld.elements[14] / 40)}`;
+        const key = `${mat.uuid}|${m.castShadow}|${m.receiveShadow}|${cell}`;
+        let b = buckets.get(key);
+        if (!b) {
+          b = { mat, cast: m.castShadow, receive: m.receiveShadow, geos: [] };
+          buckets.set(key, b);
+        }
+        b.geos.push(g);
+        merged.add(m);
+        originals.add(m.geometry);
+      });
+    }
+
+    if (merged.size === 0) return;
+    for (const m of merged) m.removeFromParent();
+    // Drop now-empty groups (e.g. bridge groups whose parts were all merged)
+    for (const root of roots) {
+      if (root.parent && !(root as THREE.Mesh).isMesh) {
+        let hasMesh = false;
+        root.traverse((o) => {
+          if ((o as THREE.Mesh).isMesh) hasMesh = true;
+        });
+        if (!hasMesh) root.removeFromParent();
+      }
+    }
+    for (const g of originals) g.dispose();
+    for (let i = this.shootables.length - 1; i >= 0; i--) {
+      if (merged.has(this.shootables[i])) this.shootables.splice(i, 1);
+    }
+
+    for (const b of buckets.values()) {
+      const geo = BufferGeometryUtils.mergeGeometries(b.geos, false);
+      for (const g of b.geos) g.dispose();
+      if (!geo) continue;
+      geo.computeBoundingSphere();
+      geo.computeBoundingBox();
+      const mesh = new THREE.Mesh(geo, b.mat);
+      mesh.castShadow = b.cast;
+      mesh.receiveShadow = b.receive;
+      mesh.matrixAutoUpdate = false;
+      mesh.updateMatrix();
+      this.rootGroup.add(mesh);
+      this.shootables.push(mesh);
+      this.disposables.push(geo);
+    }
+  }
+
+  /** Simple instanced trunk + cone trees, used only when the plant glTF fails to load. */
+  private spawnFallbackTrees(
+    items: { x: number; y: number; z: number; ry: number; sx: number; sy: number; sz: number }[],
+    opts: {
+      castShadow: boolean;
+      trunkHeight: number;
+      trunkRadius: number;
+      canopyRadius: number;
+      canopyHeight: number;
+      canopyBase: number;
+      color: number;
+    }
+  ): void {
+    if (items.length === 0) return;
+
+    const trunkGeo = new THREE.CylinderGeometry(opts.trunkRadius * 0.7, opts.trunkRadius, opts.trunkHeight, 6);
+    trunkGeo.translate(0, opts.trunkHeight * 0.5, 0);
+    const canopyGeo = new THREE.ConeGeometry(opts.canopyRadius, opts.canopyHeight, 7);
+    canopyGeo.translate(0, opts.canopyBase + opts.canopyHeight * 0.5, 0);
+    const trunkMat = new THREE.MeshStandardMaterial({ color: 0x4a3a2a, roughness: 0.95 });
+    const canopyMat = new THREE.MeshStandardMaterial({ color: opts.color, roughness: 0.9 });
+
+    const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, items.length);
+    const canopies = new THREE.InstancedMesh(canopyGeo, canopyMat, items.length);
+    const m = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const p = new THREE.Vector3();
+    const s = new THREE.Vector3();
+    const up = new THREE.Vector3(0, 1, 0);
+    items.forEach((it, i) => {
+      p.set(it.x, it.y, it.z);
+      q.setFromAxisAngle(up, it.ry);
+      s.set(it.sx, it.sy, it.sz);
+      m.compose(p, q, s);
+      trunks.setMatrixAt(i, m);
+      canopies.setMatrixAt(i, m);
+    });
+    trunks.castShadow = canopies.castShadow = opts.castShadow;
+    trunks.computeBoundingSphere();
+    canopies.computeBoundingSphere();
+
+    this.rootGroup.add(trunks, canopies);
+    this.shootables.push(trunks);
+    this.disposables.push(trunkGeo, canopyGeo, trunkMat, canopyMat, trunks, canopies);
+  }
+
+  /** The sky dome mesh (used to bake the sky environment map). */
+  public getSkyDome(): THREE.Mesh | null {
+    return this.skyDome ?? null;
   }
 
   public dispose(scene: THREE.Scene): void {

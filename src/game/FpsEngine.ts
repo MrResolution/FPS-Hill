@@ -12,6 +12,10 @@ import {
   GamepadLayout,
   GamepadTelemetry,
 } from './GamepadManager';
+import { Enemy, PLAYER_EYE_HEIGHT } from './Enemy';
+import { PostFX, ResolutionScaler } from './PostFX';
+
+export { Enemy };
 
 export type GameState = 'START' | 'PLAYING' | 'PAUSED' | 'GAMEOVER';
 
@@ -88,6 +92,12 @@ const _slopeNormal = new THREE.Vector3();
 const _rayOrigin = new THREE.Vector2(0, 0);
 const _reticleRayOrigin = new THREE.Vector2(0, 0);
 const _projVec = new THREE.Vector3();
+const _instMatrix = new THREE.Matrix4();
+const _sunDir = new THREE.Vector3();
+const _sunRight = new THREE.Vector3();
+const _sunUp = new THREE.Vector3();
+const _worldUp = new THREE.Vector3(0, 1, 0);
+
 
 // ============================================================================
 // 1. REALISTIC ACOUSTIC AUDIO ENGINE (Real Uploaded Gunshot, Reload, Forest &
@@ -127,6 +137,18 @@ export class AudioManager {
   private waterAmbGain: GainNode | null = null;
 
   public isMuted = false;
+
+  /** Stop the ambience loops and close the audio context (engine teardown / hot reload). */
+  public dispose(): void {
+    try {
+      this.forestSource?.stop();
+      this.waterSampleSource?.stop();
+    } catch {
+      // already stopped
+    }
+    void this.ctx?.close().catch(() => {});
+    this.ctx = null;
+  }
 
   constructor() {
     this.preloadRawAssets();
@@ -554,6 +576,47 @@ export class AudioManager {
     }
   }
 
+  private enemyShotVoices = 0;
+
+  /** Enemy gunshot: quieter and duller with distance, panned toward the shooter. */
+  public playEnemyShot(distance: number, pan: number): void {
+    if (this.isMuted || !this.ctx || !this.dryBus || !this.reverbSend || !this.shootBuffer) return;
+    if (this.enemyShotVoices > 10) return; // cap overlapping voices in big firefights
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+    const src = ctx.createBufferSource();
+    src.buffer = this.shootBuffer;
+    src.playbackRate.value = 1.04 + Math.random() * 0.1;
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = THREE.MathUtils.lerp(9000, 1200, THREE.MathUtils.clamp(distance / 70, 0, 1));
+
+    const gain = ctx.createGain();
+    const level = 0.55 / (1 + distance * 0.07);
+    gain.gain.setValueAtTime(level, now);
+    gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.4);
+
+    const panner = ctx.createStereoPanner();
+    panner.pan.value = pan * 0.8;
+
+    const send = ctx.createGain();
+    send.gain.value = 0.2 + THREE.MathUtils.clamp(distance / 60, 0, 1) * 0.4;
+
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(panner);
+    panner.connect(this.dryBus);
+    gain.connect(send);
+    send.connect(this.reverbSend);
+
+    this.enemyShotVoices++;
+    src.onended = () => {
+      this.enemyShotVoices--;
+    };
+    src.start(now, 0, 0.42);
+  }
+
   public playEmptyClick(): void {
     if (this.isMuted || !this.ctx || !this.dryBus) return;
     const now = this.ctx.currentTime;
@@ -738,7 +801,7 @@ export class Player {
   public velocity = new THREE.Vector3();
   public yaw = 0; // Facing North (-Z) along the winding road
   public pitch = 0;
-  public readonly eyeHeight = 1.7;
+  public readonly eyeHeight = PLAYER_EYE_HEIGHT;
   public readonly radius = 0.46;
   public hp = 100;
   public readonly maxHp = 100;
@@ -1230,8 +1293,26 @@ export class Weapon {
 
   private loadFbxArmsAndRifle(): void {
     const texLoader = new THREE.TextureLoader();
+    // The arm/rifle maps ship at up to 4096² (≈90 MB of GPU memory each with
+    // mipmaps). The viewmodel never covers enough screen to need that, so they
+    // are downscaled to 2048² before their first GPU upload: 4x less VRAM and
+    // much faster uploads, with no visible difference in play.
+    const MAX_VIEWMODEL_TEX = 2048;
     const loadTex = (url: string, isSRGB: boolean): THREE.Texture => {
-      const t = texLoader.load(url);
+      const t = texLoader.load(url, (tex) => {
+        const img = tex.image as HTMLImageElement | undefined;
+        if (!img || !img.width || Math.max(img.width, img.height) <= MAX_VIEWMODEL_TEX) return;
+        const scale = MAX_VIEWMODEL_TEX / Math.max(img.width, img.height);
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.round(img.width * scale);
+        canvas.height = Math.round(img.height * scale);
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        tex.image = canvas;
+        tex.needsUpdate = true;
+      });
       t.colorSpace = isSRGB ? THREE.SRGBColorSpace : THREE.NoColorSpace;
       t.anisotropy = 8;
       return t;
@@ -1747,7 +1828,7 @@ export class Weapon {
     }
 
     this.magAmmo--;
-    this.fireCooldown = this.fireInterval;
+    this.fireCooldown += this.fireInterval;
 
     // Cancel inspect or draw tail immediately on shot
     this.inspectTimer = 0;
@@ -1815,9 +1896,11 @@ export class Weapon {
   public update(dt: number, isMoving: boolean, isSprinting: boolean, isGrounded: boolean): void {
     this.timeSinceLastShot += dt;
 
-    if (this.fireCooldown > 0) {
-      this.fireCooldown = Math.max(0, this.fireCooldown - dt);
-    }
+    // Let the cooldown go up to one frame negative so the leftover time carries
+    // into the next shot. Without this, every shot waits for a whole frame
+    // boundary and the fire rate drops on low frame rates (8.6 rps at 60 fps
+    // but only 6.7 at 20 fps).
+    this.fireCooldown = Math.max(-dt, this.fireCooldown - dt);
 
     if (this.drawTimer > 0) {
       this.drawTimer = Math.max(0, this.drawTimer - dt);
@@ -1940,1248 +2023,7 @@ export class Weapon {
 }
 
 
-// ============================================================================
-// 4. REALISTIC MULTIPLAYER OPPONENT OPERATOR CHARACTER
-//    (Articulated Tactical Soldier with Multi-Cam Ripstop BDU, Cordura Plate
-//     Carrier, Ballistic FAST Helmet + Quad NVG, Suppressed Tactical Carbine,
-//     Multi-Joint Locomotion, Aiming & Muzzle-Flash Firing, 2x Headshot)
-// ============================================================================
-interface OperatorSharedAssets {
-  camoTex: THREE.CanvasTexture;
-  corduraTex: THREE.CanvasTexture;
-  helmetTex: THREE.CanvasTexture;
-  bduMat: THREE.MeshStandardMaterial;
-  vestMat: THREE.MeshStandardMaterial;
-  pouchMat: THREE.MeshStandardMaterial;
-  helmetMat: THREE.MeshStandardMaterial;
-  balaclavaMat: THREE.MeshStandardMaterial;
-  skinMat: THREE.MeshStandardMaterial;
-  gloveMat: THREE.MeshStandardMaterial;
-  bootMat: THREE.MeshStandardMaterial;
-  padMat: THREE.MeshStandardMaterial;
-  goggleLensMat: THREE.MeshStandardMaterial;
-  nvgLensMat: THREE.MeshStandardMaterial;
-  gunMetalMat: THREE.MeshStandardMaterial;
-  gunPolymerMat: THREE.MeshStandardMaterial;
-  brassMat: THREE.MeshStandardMaterial;
-  patchEmissiveMat: THREE.MeshStandardMaterial;
-}
-
-let _sharedOperatorAssets: OperatorSharedAssets | null = null;
-
-function getSharedOperatorAssets(): OperatorSharedAssets {
-  if (_sharedOperatorAssets) return _sharedOperatorAssets;
-
-  // 1. Procedural Woodland Multi-Cam Ripstop Fabric Texture (256x256)
-  const camoCanvas = document.createElement('canvas');
-  camoCanvas.width = 256;
-  camoCanvas.height = 256;
-  const cCtx = camoCanvas.getContext('2d')!;
-  cCtx.fillStyle = '#4c5344';
-  cCtx.fillRect(0, 0, 256, 256);
-
-  // Layered organic multi-cam blotches (coyote tan, dark olive, charcoal bark, sage)
-  const palette = ['#383f32', '#615946', '#2b2e27', '#736c56', '#3f4a38'];
-  let seed = 918273;
-  const nextRand = () => {
-    seed = (seed * 1664525 + 1013904223) >>> 0;
-    return seed / 4294967296;
-  };
-  for (let i = 0; i < 140; i++) {
-    cCtx.fillStyle = palette[i % palette.length];
-    const cx = nextRand() * 256;
-    const cy = nextRand() * 256;
-    const rx = 10 + nextRand() * 26;
-    const ry = 6 + nextRand() * 16;
-    const rot = nextRand() * Math.PI;
-    for (const ox of [-256, 0, 256]) {
-      for (const oy of [-256, 0, 256]) {
-        cCtx.save();
-        cCtx.translate(cx + ox, cy + oy);
-        cCtx.rotate(rot);
-        cCtx.beginPath();
-        cCtx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
-        cCtx.fill();
-        cCtx.restore();
-      }
-    }
-  }
-  // Fine ripstop crosshatch micro-grid
-  cCtx.strokeStyle = 'rgba(15, 18, 14, 0.16)';
-  cCtx.lineWidth = 1;
-  for (let g = 0; g < 256; g += 4) {
-    cCtx.beginPath();
-    cCtx.moveTo(g, 0);
-    cCtx.lineTo(g, 256);
-    cCtx.moveTo(0, g);
-    cCtx.lineTo(256, g);
-    cCtx.stroke();
-  }
-  const camoTex = new THREE.CanvasTexture(camoCanvas);
-  camoTex.colorSpace = THREE.SRGBColorSpace;
-  camoTex.wrapS = THREE.RepeatWrapping;
-  camoTex.wrapT = THREE.RepeatWrapping;
-  camoTex.repeat.set(2, 2);
-
-  // 2. Procedural 1000D Cordura Nylon & MOLLE Webbing Texture (256x256)
-  const corduraCanvas = document.createElement('canvas');
-  corduraCanvas.width = 256;
-  corduraCanvas.height = 256;
-  const vCtx = corduraCanvas.getContext('2d')!;
-  vCtx.fillStyle = '#36332c';
-  vCtx.fillRect(0, 0, 256, 256);
-  for (let y = 0; y < 256; y += 2) {
-    for (let x = 0; x < 256; x += 2) {
-      const n = Math.floor((nextRand() - 0.5) * 18);
-      vCtx.fillStyle = `rgb(${54 + n}, ${51 + n}, ${44 + n})`;
-      vCtx.fillRect(x, y, 2, 2);
-    }
-  }
-  // Horizontal PALS/MOLLE webbing straps & bar-tack stitching
-  for (let row = 16; row < 256; row += 32) {
-    vCtx.fillStyle = 'rgba(28, 26, 22, 0.55)';
-    vCtx.fillRect(0, row, 256, 12);
-    vCtx.fillStyle = 'rgba(85, 79, 66, 0.35)';
-    vCtx.fillRect(0, row + 1, 256, 2);
-    vCtx.fillStyle = 'rgba(18, 16, 13, 0.7)';
-    for (let col = 12; col < 256; col += 24) {
-      vCtx.fillRect(col, row - 1, 3, 14);
-    }
-  }
-  const corduraTex = new THREE.CanvasTexture(corduraCanvas);
-  corduraTex.colorSpace = THREE.SRGBColorSpace;
-  corduraTex.wrapS = THREE.RepeatWrapping;
-  corduraTex.wrapT = THREE.RepeatWrapping;
-
-  // 3. Ballistic Matte Kevlar / Carbon-Weave Helmet Texture (128x128)
-  const helmCanvas = document.createElement('canvas');
-  helmCanvas.width = 128;
-  helmCanvas.height = 128;
-  const hCtx = helmCanvas.getContext('2d')!;
-  hCtx.fillStyle = '#2d322b';
-  hCtx.fillRect(0, 0, 128, 128);
-  for (let y = 0; y < 128; y += 2) {
-    for (let x = 0; x < 128; x += 2) {
-      const diag = ((x + y) >> 1) & 1;
-      const v = diag ? 49 : 41;
-      hCtx.fillStyle = `rgb(${v}, ${v + 4}, ${v - 2})`;
-      hCtx.fillRect(x, y, 2, 2);
-    }
-  }
-  const helmetTex = new THREE.CanvasTexture(helmCanvas);
-  helmetTex.colorSpace = THREE.SRGBColorSpace;
-  helmetTex.wrapS = THREE.RepeatWrapping;
-  helmetTex.wrapT = THREE.RepeatWrapping;
-  helmetTex.repeat.set(3, 3);
-
-  _sharedOperatorAssets = {
-    camoTex,
-    corduraTex,
-    helmetTex,
-    bduMat: new THREE.MeshStandardMaterial({
-      color: 0xd8dfd0,
-      map: camoTex,
-      roughness: 0.86,
-      metalness: 0.04,
-    }),
-    vestMat: new THREE.MeshStandardMaterial({
-      color: 0xc8bfa8,
-      map: corduraTex,
-      roughness: 0.78,
-      metalness: 0.08,
-    }),
-    pouchMat: new THREE.MeshStandardMaterial({
-      color: 0x9b927e,
-      map: corduraTex,
-      roughness: 0.82,
-      metalness: 0.05,
-    }),
-    helmetMat: new THREE.MeshStandardMaterial({
-      color: 0xbac2b4,
-      map: helmetTex,
-      roughness: 0.52,
-      metalness: 0.22,
-    }),
-    balaclavaMat: new THREE.MeshStandardMaterial({
-      color: 0x1c1e1b,
-      roughness: 0.92,
-      metalness: 0.02,
-    }),
-    skinMat: new THREE.MeshStandardMaterial({
-      color: 0xc6987a,
-      roughness: 0.64,
-      metalness: 0.02,
-    }),
-    gloveMat: new THREE.MeshStandardMaterial({
-      color: 0x3b352c,
-      roughness: 0.72,
-      metalness: 0.08,
-    }),
-    bootMat: new THREE.MeshStandardMaterial({
-      color: 0x26211b,
-      roughness: 0.68,
-      metalness: 0.12,
-    }),
-    padMat: new THREE.MeshStandardMaterial({
-      color: 0x1b1e1b,
-      roughness: 0.45,
-      metalness: 0.28,
-    }),
-    goggleLensMat: new THREE.MeshStandardMaterial({
-      color: 0x11161d,
-      emissive: 0x7f1d1d,
-      emissiveIntensity: 0.35,
-      roughness: 0.14,
-      metalness: 0.88,
-    }),
-    nvgLensMat: new THREE.MeshStandardMaterial({
-      color: 0x0f172a,
-      emissive: 0xdc2626,
-      emissiveIntensity: 0.95,
-      roughness: 0.12,
-      metalness: 0.85,
-    }),
-    gunMetalMat: new THREE.MeshStandardMaterial({
-      color: 0x22272e,
-      roughness: 0.34,
-      metalness: 0.86,
-    }),
-    gunPolymerMat: new THREE.MeshStandardMaterial({
-      color: 0x16181b,
-      roughness: 0.62,
-      metalness: 0.22,
-    }),
-    brassMat: new THREE.MeshStandardMaterial({
-      color: 0xb59449,
-      roughness: 0.38,
-      metalness: 0.78,
-    }),
-    patchEmissiveMat: new THREE.MeshStandardMaterial({
-      color: 0xef4444,
-      emissive: 0xdc2626,
-      emissiveIntensity: 0.85,
-      roughness: 0.3,
-      metalness: 0.1,
-    }),
-  };
-
-  return _sharedOperatorAssets;
-}
-
-export class Enemy {
-  public readonly group = new THREE.Group();
-  public hp = 100;
-  public readonly maxHp = 100;
-  public speed = 4.6;
-  public state: 'CHASING' | 'DYING' | 'DEAD' = 'CHASING';
-  public hitFlashTimer = 0;
-  public deathTimer = 0;
-  public attackCooldown = 0;
-  public readonly radius = 0.52;
-
-  // Articulated upper/lower body & limb hierarchy for realistic tactical operator movement
-  private pelvisGroup = new THREE.Group();
-  private upperBodyPivot = new THREE.Group();
-  private headPivot = new THREE.Group();
-  private leftArmPivot = new THREE.Group();
-  private leftForearmPivot = new THREE.Group();
-  private rightArmPivot = new THREE.Group();
-  private rightForearmPivot = new THREE.Group();
-  private leftLegPivot = new THREE.Group();
-  private leftShinPivot = new THREE.Group();
-  private rightLegPivot = new THREE.Group();
-  private rightShinPivot = new THREE.Group();
-  private rifleGroup = new THREE.Group();
-  private muzzleFlashMesh: THREE.Mesh;
-  private muzzleFlashTimer = 0;
-  private recoilKick = 0;
-
-  private walkCycle = Math.random() * Math.PI * 2;
-  private idleTime = Math.random() * 10.0;
-  private pathTimer = Math.random() * 0.4;
-  private waypointX = 0;
-  private waypointZ = 0;
-
-  private bodyMeshes: THREE.Mesh[] = [];
-  private originalColors: number[] = [];
-  private originalEmissives: number[] = [];
-  private originalEmissiveIntensities: number[] = [];
-
-  constructor(
-    scene: THREE.Scene,
-    spawnPos: THREE.Vector3,
-    speed: number,
-    isSoftwareGl: boolean
-  ) {
-    this.speed = speed;
-    this.group.position.copy(spawnPos);
-    this.waypointX = spawnPos.x;
-    this.waypointZ = spawnPos.z;
-
-    const assets = getSharedOperatorAssets();
-
-    // Per-instance material clones so damage flash only highlights this specific operator
-    const matCache = new Map<THREE.MeshStandardMaterial, THREE.MeshStandardMaterial>();
-    const getInstanceMat = (shared: THREE.MeshStandardMaterial): THREE.MeshStandardMaterial => {
-      let cloned = matCache.get(shared);
-      if (!cloned) {
-        cloned = shared.clone();
-        matCache.set(shared, cloned);
-      }
-      return cloned;
-    };
-
-    const registerMesh = (mesh: THREE.Mesh, isHead: boolean) => {
-      mesh.castShadow = !isSoftwareGl;
-      mesh.receiveShadow = !isSoftwareGl;
-      mesh.userData = { enemy: this, isHead };
-      const mat = getInstanceMat(mesh.material as THREE.MeshStandardMaterial);
-      mesh.material = mat;
-      if (!this.bodyMeshes.some((m) => m.material === mat)) {
-        this.originalColors.push(mat.color.getHex());
-        this.originalEmissives.push(mat.emissive.getHex());
-        this.originalEmissiveIntensities.push(mat.emissiveIntensity);
-      } else {
-        const idx = this.bodyMeshes.findIndex((m) => m.material === mat);
-        this.originalColors.push(this.originalColors[idx]);
-        this.originalEmissives.push(this.originalEmissives[idx]);
-        this.originalEmissiveIntensities.push(this.originalEmissiveIntensities[idx]);
-      }
-      this.bodyMeshes.push(mesh);
-    };
-
-    // ------------------------------------------------------------------------
-    // 1. PELVIS, TACTICAL BATTLE BELT, DROP-LEG HOLSTER & DUMP POUCH
-    // ------------------------------------------------------------------------
-    this.pelvisGroup.position.set(0, 0.92, 0);
-    this.group.add(this.pelvisGroup);
-
-    const pelvisMesh = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.185, 0.165, 0.2, 14),
-      assets.bduMat
-    );
-    pelvisMesh.scale.set(1.12, 1.0, 0.82);
-    registerMesh(pelvisMesh, false);
-    this.pelvisGroup.add(pelvisMesh);
-
-    const battleBelt = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.205, 0.205, 0.085, 16),
-      assets.vestMat
-    );
-    battleBelt.position.y = 0.05;
-    battleBelt.scale.set(1.14, 1.0, 0.86);
-    registerMesh(battleBelt, false);
-    this.pelvisGroup.add(battleBelt);
-
-    const beltBuckle = new THREE.Mesh(new THREE.BoxGeometry(0.065, 0.06, 0.03), assets.brassMat);
-    beltBuckle.position.set(0, 0.05, 0.178);
-    registerMesh(beltBuckle, false);
-    this.pelvisGroup.add(beltBuckle);
-
-    // Rear utility dump pouch & IFAK medkit on belt
-    const dumpPouch = new THREE.Mesh(
-      new THREE.BoxGeometry(0.13, 0.15, 0.085),
-      assets.pouchMat
-    );
-    dumpPouch.position.set(-0.08, 0.01, -0.185);
-    registerMesh(dumpPouch, false);
-    this.pelvisGroup.add(dumpPouch);
-
-    const ifakPouch = new THREE.Mesh(
-      new THREE.BoxGeometry(0.12, 0.11, 0.08),
-      assets.vestMat
-    );
-    ifakPouch.position.set(0.09, 0.03, -0.185);
-    registerMesh(ifakPouch, false);
-    this.pelvisGroup.add(ifakPouch);
-
-    // ------------------------------------------------------------------------
-    // 2. ARTICULATED LEGS (Thighs, Molded Knee Pads, Calves, Combat Boots)
-    // ------------------------------------------------------------------------
-    const buildLeg = (isLeft: boolean) => {
-      const s = isLeft ? -1 : 1;
-      const hipPivot = isLeft ? this.leftLegPivot : this.rightLegPivot;
-      const shinPivot = isLeft ? this.leftShinPivot : this.rightShinPivot;
-
-      hipPivot.position.set(s * 0.115, -0.04, 0);
-      this.pelvisGroup.add(hipPivot);
-
-      // Sculpted BDU thigh with cargo pocket
-      const thigh = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.098, 0.078, 0.42, 12),
-        assets.bduMat
-      );
-      thigh.position.set(0, -0.21, 0);
-      thigh.scale.set(1.04, 1.0, 1.08);
-      registerMesh(thigh, false);
-      hipPivot.add(thigh);
-
-      const cargoPocket = new THREE.Mesh(
-        new THREE.BoxGeometry(0.035, 0.16, 0.12),
-        assets.bduMat
-      );
-      cargoPocket.position.set(s * 0.095, -0.22, 0.01);
-      registerMesh(cargoPocket, false);
-      hipPivot.add(cargoPocket);
-
-      // Right thigh Kydex drop-leg sidearm holster + retention straps
-      if (!isLeft) {
-        const holsterMount = new THREE.Mesh(
-          new THREE.BoxGeometry(0.045, 0.17, 0.105),
-          assets.padMat
-        );
-        holsterMount.position.set(0.108, -0.19, 0.02);
-        registerMesh(holsterMount, false);
-        hipPivot.add(holsterMount);
-
-        const pistolGrip = new THREE.Mesh(
-          new THREE.BoxGeometry(0.032, 0.08, 0.045),
-          assets.gunPolymerMat
-        );
-        pistolGrip.position.set(0.115, -0.1, -0.01);
-        pistolGrip.rotation.x = 0.28;
-        registerMesh(pistolGrip, false);
-        hipPivot.add(pistolGrip);
-      }
-
-      // Knee joint & lower shin hierarchy
-      shinPivot.position.set(0, -0.42, 0);
-      hipPivot.add(shinPivot);
-
-      // Hard-shell tactical knee pad + cap
-      const kneePad = new THREE.Mesh(
-        new THREE.BoxGeometry(0.115, 0.125, 0.055),
-        assets.padMat
-      );
-      kneePad.position.set(0, -0.01, 0.072);
-      registerMesh(kneePad, false);
-      shinPivot.add(kneePad);
-
-      // Lower BDU calf/shin
-      const shin = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.076, 0.058, 0.38, 12),
-        assets.bduMat
-      );
-      shin.position.set(0, -0.19, -0.005);
-      registerMesh(shin, false);
-      shinPivot.add(shin);
-
-      // Combat boot ankle collar, heel & lugged Vibram sole
-      const bootAnkle = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.064, 0.068, 0.15, 12),
-        assets.bootMat
-      );
-      bootAnkle.position.set(0, -0.37, -0.008);
-      registerMesh(bootAnkle, false);
-      shinPivot.add(bootAnkle);
-
-      const bootFoot = new THREE.Mesh(
-        new THREE.BoxGeometry(0.115, 0.085, 0.245),
-        assets.bootMat
-      );
-      bootFoot.position.set(0, -0.425, 0.038);
-      registerMesh(bootFoot, false);
-      shinPivot.add(bootFoot);
-
-      const bootSole = new THREE.Mesh(
-        new THREE.BoxGeometry(0.122, 0.028, 0.256),
-        assets.padMat
-      );
-      bootSole.position.set(0, -0.458, 0.038);
-      registerMesh(bootSole, false);
-      shinPivot.add(bootSole);
-    };
-
-    buildLeg(true);
-    buildLeg(false);
-
-    // ------------------------------------------------------------------------
-    // 3. UPPER TORSO, PLATE CARRIER VEST, MAG POUCHES, RADIO & BACKPACK
-    // ------------------------------------------------------------------------
-    this.upperBodyPivot.position.set(0, 0.08, 0);
-    this.pelvisGroup.add(this.upperBodyPivot);
-
-    // Combat shirt torso core
-    const torsoCore = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.215, 0.18, 0.52, 16),
-      assets.bduMat
-    );
-    torsoCore.position.set(0, 0.26, 0);
-    torsoCore.scale.set(1.16, 1.0, 0.82);
-    registerMesh(torsoCore, false);
-    this.upperBodyPivot.add(torsoCore);
-
-    // Tactical JPC Plate Carrier chassis (front & rear SAPI ballistic plates + cummerbund)
-    const frontPlate = new THREE.Mesh(
-      new THREE.BoxGeometry(0.34, 0.38, 0.065),
-      assets.vestMat
-    );
-    frontPlate.position.set(0, 0.28, 0.155);
-    frontPlate.rotation.x = -0.05;
-    registerMesh(frontPlate, false);
-    this.upperBodyPivot.add(frontPlate);
-
-    const rearPlate = new THREE.Mesh(
-      new THREE.BoxGeometry(0.33, 0.39, 0.06),
-      assets.vestMat
-    );
-    rearPlate.position.set(0, 0.29, -0.155);
-    rearPlate.rotation.x = 0.04;
-    registerMesh(rearPlate, false);
-    this.upperBodyPivot.add(rearPlate);
-
-    const cummerbund = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.23, 0.215, 0.17, 16),
-      assets.vestMat
-    );
-    cummerbund.position.set(0, 0.18, 0);
-    cummerbund.scale.set(1.18, 1.0, 0.88);
-    registerMesh(cummerbund, false);
-    this.upperBodyPivot.add(cummerbund);
-
-    // Padded plate carrier shoulder straps
-    for (const s of [-1, 1]) {
-      const strap = new THREE.Mesh(
-        new THREE.BoxGeometry(0.085, 0.045, 0.32),
-        assets.vestMat
-      );
-      strap.position.set(s * 0.135, 0.5, 0.0);
-      registerMesh(strap, false);
-      this.upperBodyPivot.add(strap);
-    }
-
-    // 3 Front STANAG 5.56 Rifle Magazine Pouches + protruding mag baseplates
-    for (let m = -1; m <= 1; m++) {
-      const magPouch = new THREE.Mesh(
-        new THREE.BoxGeometry(0.088, 0.165, 0.058),
-        assets.pouchMat
-      );
-      magPouch.position.set(m * 0.1, 0.195, 0.205);
-      registerMesh(magPouch, false);
-      this.upperBodyPivot.add(magPouch);
-
-      const magPull = new THREE.Mesh(
-        new THREE.BoxGeometry(0.068, 0.045, 0.036),
-        assets.gunPolymerMat
-      );
-      magPull.position.set(m * 0.1, 0.29, 0.205);
-      registerMesh(magPull, false);
-      this.upperBodyPivot.add(magPull);
-    }
-
-    // Upper chest Admin Patch + Hostile Red IFF IR Beacon
-    const adminPanel = new THREE.Mesh(
-      new THREE.BoxGeometry(0.18, 0.085, 0.025),
-      assets.pouchMat
-    );
-    adminPanel.position.set(0, 0.37, 0.192);
-    registerMesh(adminPanel, false);
-    this.upperBodyPivot.add(adminPanel);
-
-    const iffPatch = new THREE.Mesh(
-      new THREE.BoxGeometry(0.075, 0.032, 0.03),
-      assets.patchEmissiveMat
-    );
-    iffPatch.position.set(0.035, 0.375, 0.198);
-    registerMesh(iffPatch, false);
-    this.upperBodyPivot.add(iffPatch);
-
-    // Left-chest PRC-152 Tactical Radio + Whip Antenna
-    const radioBody = new THREE.Mesh(
-      new THREE.BoxGeometry(0.065, 0.14, 0.045),
-      assets.gunPolymerMat
-    );
-    radioBody.position.set(-0.145, 0.37, 0.185);
-    registerMesh(radioBody, false);
-    this.upperBodyPivot.add(radioBody);
-
-    const radioAntenna = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.005, 0.007, 0.32, 6),
-      assets.gunPolymerMat
-    );
-    radioAntenna.position.set(-0.165, 0.56, 0.175);
-    radioAntenna.rotation.z = 0.08;
-    registerMesh(radioAntenna, false);
-    this.upperBodyPivot.add(radioAntenna);
-
-    // Rear Tactical Assault Pack / Hydration Carrier
-    const assaultPack = new THREE.Mesh(
-      new THREE.BoxGeometry(0.28, 0.35, 0.145),
-      assets.pouchMat
-    );
-    assaultPack.position.set(0, 0.29, -0.235);
-    registerMesh(assaultPack, false);
-    this.upperBodyPivot.add(assaultPack);
-
-    const lowerPackPocket = new THREE.Mesh(
-      new THREE.BoxGeometry(0.24, 0.15, 0.06),
-      assets.vestMat
-    );
-    lowerPackPocket.position.set(0, 0.21, -0.32);
-    registerMesh(lowerPackPocket, false);
-    this.upperBodyPivot.add(lowerPackPocket);
-
-    // ------------------------------------------------------------------------
-    // 4. HEAD, BALACLAVA, BALLISTIC GOGGLES, FAST HELMET, PELTOR COMTACS & NVG
-    //    (All registered with isHead = true for accurate 2x Headshot hitbox!)
-    // ------------------------------------------------------------------------
-    this.headPivot.position.set(0, 0.54, 0.01);
-    this.upperBodyPivot.add(this.headPivot);
-
-    // Neck & Balaclava collar
-    const neck = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.072, 0.084, 0.11, 12),
-      assets.balaclavaMat
-    );
-    neck.position.set(0, 0.04, 0);
-    registerMesh(neck, true);
-    this.headPivot.add(neck);
-
-    // Sculpted human head wrapped in tactical balaclava
-    const headCranium = new THREE.Mesh(
-      new THREE.SphereGeometry(0.125, 16, 14),
-      assets.balaclavaMat
-    );
-    headCranium.position.set(0, 0.155, 0.01);
-    headCranium.scale.set(0.94, 1.12, 1.02);
-    registerMesh(headCranium, true);
-    this.headPivot.add(headCranium);
-
-    // Exposed upper cheek / eye bridge skin cutout
-    const eyeBridgeSkin = new THREE.Mesh(
-      new THREE.BoxGeometry(0.155, 0.048, 0.08),
-      assets.skinMat
-    );
-    eyeBridgeSkin.position.set(0, 0.168, 0.092);
-    registerMesh(eyeBridgeSkin, true);
-    this.headPivot.add(eyeBridgeSkin);
-
-    // Wrap-around Ballistic Goggles (matte polymer frame + tinted Crimson-IR anti-fog lens)
-    const goggleFrame = new THREE.Mesh(
-      new THREE.BoxGeometry(0.195, 0.072, 0.095),
-      assets.padMat
-    );
-    goggleFrame.position.set(0, 0.17, 0.094);
-    registerMesh(goggleFrame, true);
-    this.headPivot.add(goggleFrame);
-
-    const goggleLens = new THREE.Mesh(
-      new THREE.BoxGeometry(0.178, 0.052, 0.03),
-      assets.goggleLensMat
-    );
-    goggleLens.position.set(0, 0.17, 0.132);
-    registerMesh(goggleLens, true);
-    this.headPivot.add(goggleLens);
-
-    // High-Cut Ops-Core FAST Ballistic Helmet dome + ARC side rails
-    const helmetShell = new THREE.Mesh(
-      new THREE.SphereGeometry(0.144, 18, 14, 0, Math.PI * 2, 0, Math.PI * 0.62),
-      assets.helmetMat
-    );
-    helmetShell.position.set(0, 0.172, 0.0);
-    helmetShell.rotation.x = -0.12;
-    helmetShell.scale.set(0.98, 1.04, 1.08);
-    registerMesh(helmetShell, true);
-    this.headPivot.add(helmetShell);
-
-    // Peltor ComTac Tactical Headset Ear Cups + Boom Mic
-    for (const s of [-1, 1]) {
-      const earCup = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.048, 0.048, 0.036, 12),
-        assets.padMat
-      );
-      earCup.rotation.z = Math.PI * 0.5;
-      earCup.position.set(s * 0.132, 0.155, -0.005);
-      registerMesh(earCup, true);
-      this.headPivot.add(earCup);
-
-      const arcRail = new THREE.Mesh(
-        new THREE.BoxGeometry(0.022, 0.028, 0.12),
-        assets.gunPolymerMat
-      );
-      arcRail.position.set(s * 0.138, 0.205, 0.01);
-      registerMesh(arcRail, true);
-      this.headPivot.add(arcRail);
-    }
-
-    // Front NVG Aluminum Wilcox Mount + GPNVG-18 Quad-Tube Night Vision Array (stowed tilted up)
-    const nvgMount = new THREE.Mesh(
-      new THREE.BoxGeometry(0.048, 0.055, 0.04),
-      assets.brassMat
-    );
-    nvgMount.position.set(0, 0.245, 0.14);
-    registerMesh(nvgMount, true);
-    this.headPivot.add(nvgMount);
-
-    const nvgBridge = new THREE.Mesh(
-      new THREE.BoxGeometry(0.185, 0.026, 0.036),
-      assets.gunPolymerMat
-    );
-    nvgBridge.position.set(0, 0.258, 0.175);
-    registerMesh(nvgBridge, true);
-    this.headPivot.add(nvgBridge);
-
-    for (const tx of [-0.072, -0.026, 0.026, 0.072]) {
-      const tube = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.017, 0.019, 0.078, 10),
-        assets.gunPolymerMat
-      );
-      tube.rotation.x = Math.PI * 0.42;
-      tube.position.set(tx, 0.242, 0.195);
-      registerMesh(tube, true);
-      this.headPivot.add(tube);
-
-      const lens = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.015, 0.015, 0.01, 10),
-        assets.nvgLensMat
-      );
-      lens.rotation.x = Math.PI * 0.42;
-      lens.position.set(tx, 0.233, 0.232);
-      registerMesh(lens, true);
-      this.headPivot.add(lens);
-    }
-
-    // ------------------------------------------------------------------------
-    // 5. ARTICULATED ARMS, ELBOW PADS, TACTICAL GLOVES & SUPPRESSED CARBINE
-    // ------------------------------------------------------------------------
-    const buildArm = (isLeft: boolean) => {
-      const s = isLeft ? -1 : 1;
-      const shoulderPivot = isLeft ? this.leftArmPivot : this.rightArmPivot;
-      const forearmPivot = isLeft ? this.leftForearmPivot : this.rightForearmPivot;
-
-      shoulderPivot.position.set(s * 0.245, 0.46, 0.02);
-      this.upperBodyPivot.add(shoulderPivot);
-
-      // Deltoid BDU sleeve + Velcro unit patch pocket
-      const upperArm = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.074, 0.062, 0.29, 12),
-        assets.bduMat
-      );
-      upperArm.position.set(0, -0.13, 0);
-      registerMesh(upperArm, false);
-      shoulderPivot.add(upperArm);
-
-      const shoulderPatch = new THREE.Mesh(
-        new THREE.BoxGeometry(0.022, 0.095, 0.075),
-        assets.pouchMat
-      );
-      shoulderPatch.position.set(s * 0.072, -0.1, 0);
-      registerMesh(shoulderPatch, false);
-      shoulderPivot.add(shoulderPatch);
-
-      // Elbow joint + forearm
-      forearmPivot.position.set(0, -0.27, 0);
-      shoulderPivot.add(forearmPivot);
-
-      const elbowPad = new THREE.Mesh(
-        new THREE.BoxGeometry(0.075, 0.085, 0.045),
-        assets.padMat
-      );
-      elbowPad.position.set(0, -0.01, -0.055);
-      registerMesh(elbowPad, false);
-      forearmPivot.add(elbowPad);
-
-      const forearm = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.06, 0.046, 0.26, 12),
-        assets.bduMat
-      );
-      forearm.position.set(0, -0.13, 0);
-      registerMesh(forearm, false);
-      forearmPivot.add(forearm);
-
-      // Armored knuckle tactical glove
-      const glove = new THREE.Mesh(
-        new THREE.BoxGeometry(0.072, 0.095, 0.082),
-        assets.gloveMat
-      );
-      glove.position.set(0, -0.275, 0.01);
-      registerMesh(glove, false);
-      forearmPivot.add(glove);
-    };
-
-    buildArm(true);
-    buildArm(false);
-
-    // ------------------------------------------------------------------------
-    // 6. DETAILED SUPPRESSED MK18 / M4 TACTICAL CARBINE HELD IN READY STANCE
-    // ------------------------------------------------------------------------
-    this.rifleGroup.position.set(0.05, -0.27, 0.08);
-    this.rightForearmPivot.add(this.rifleGroup);
-
-    // Upper & Lower Forged Receiver
-    const receiver = new THREE.Mesh(
-      new THREE.BoxGeometry(0.052, 0.088, 0.26),
-      assets.gunMetalMat
-    );
-    receiver.position.set(0, 0.03, 0.04);
-    registerMesh(receiver, false);
-    this.rifleGroup.add(receiver);
-
-    // Collapsible SOPMOD Buttstock & Buffer Tube
-    const stock = new THREE.Mesh(
-      new THREE.BoxGeometry(0.046, 0.105, 0.21),
-      assets.gunPolymerMat
-    );
-    stock.position.set(0, 0.015, -0.17);
-    registerMesh(stock, false);
-    this.rifleGroup.add(stock);
-
-    // Ergonomic Pistol Grip
-    const grip = new THREE.Mesh(
-      new THREE.BoxGeometry(0.038, 0.11, 0.052),
-      assets.gunPolymerMat
-    );
-    grip.position.set(0, -0.045, -0.03);
-    grip.rotation.x = -0.28;
-    registerMesh(grip, false);
-    this.rifleGroup.add(grip);
-
-    // Curved 30-Round STANAG / PMAG Magazine
-    const magazine = new THREE.Mesh(
-      new THREE.BoxGeometry(0.036, 0.175, 0.068),
-      assets.gunPolymerMat
-    );
-    magazine.position.set(0, -0.08, 0.11);
-    magazine.rotation.x = 0.22;
-    registerMesh(magazine, false);
-    this.rifleGroup.add(magazine);
-
-    // Free-Float M-LOK Quad Rail Handguard
-    const handguard = new THREE.Mesh(
-      new THREE.BoxGeometry(0.056, 0.068, 0.27),
-      assets.gunMetalMat
-    );
-    handguard.position.set(0, 0.038, 0.29);
-    registerMesh(handguard, false);
-    this.rifleGroup.add(handguard);
-
-    // Foregrip vertical tactical grip
-    const foregrip = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.016, 0.018, 0.095, 8),
-      assets.gunPolymerMat
-    );
-    foregrip.position.set(0, -0.03, 0.31);
-    registerMesh(foregrip, false);
-    this.rifleGroup.add(foregrip);
-
-    // Holographic EOTech Sight + AN/PEQ-15 Laser Module
-    const holoSight = new THREE.Mesh(
-      new THREE.BoxGeometry(0.048, 0.058, 0.085),
-      assets.gunPolymerMat
-    );
-    holoSight.position.set(0, 0.098, 0.07);
-    registerMesh(holoSight, false);
-    this.rifleGroup.add(holoSight);
-
-    const peqLaser = new THREE.Mesh(
-      new THREE.BoxGeometry(0.046, 0.028, 0.075),
-      assets.pouchMat
-    );
-    peqLaser.position.set(0, 0.085, 0.34);
-    registerMesh(peqLaser, false);
-    this.rifleGroup.add(peqLaser);
-
-    // Barrel + SOCOM QD Tactical Suppressor
-    const barrel = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.011, 0.011, 0.14, 10),
-      assets.gunMetalMat
-    );
-    barrel.rotation.x = Math.PI * 0.5;
-    barrel.position.set(0, 0.042, 0.47);
-    registerMesh(barrel, false);
-    this.rifleGroup.add(barrel);
-
-    const suppressor = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.021, 0.021, 0.18, 12),
-      assets.gunPolymerMat
-    );
-    suppressor.rotation.x = Math.PI * 0.5;
-    suppressor.position.set(0, 0.042, 0.61);
-    registerMesh(suppressor, false);
-    this.rifleGroup.add(suppressor);
-
-    // Dynamic 3D Muzzle Flash Star at suppressor tip
-    const flashMat = new THREE.MeshBasicMaterial({
-      color: 0xffb703,
-      transparent: true,
-      opacity: 0.92,
-    });
-    this.muzzleFlashMesh = new THREE.Mesh(new THREE.OctahedronGeometry(0.09, 0), flashMat);
-    this.muzzleFlashMesh.scale.set(0.85, 0.85, 2.2);
-    this.muzzleFlashMesh.position.set(0, 0.042, 0.74);
-    this.muzzleFlashMesh.visible = false;
-    this.rifleGroup.add(this.muzzleFlashMesh);
-
-    this.applyTacticalRiflePose(0, 0);
-    scene.add(this.group);
-  }
-
-  /**
-   * Poses both articulated arms, elbows, torso twist, and rifle into a realistic
-   * two-handed tactical high-ready / ADS firing stance.
-   */
-  private applyTacticalRiflePose(strideSwing: number, aimBlend: number): void {
-    const kick = this.recoilKick;
-
-    // Right arm (trigger hand tucked into shoulder pocket)
-    this.rightArmPivot.rotation.set(
-      -0.78 - aimBlend * 0.36 + strideSwing * 0.12 + kick * 0.28,
-      -0.18,
-      -0.08
-    );
-    this.rightForearmPivot.rotation.set(-0.68 - aimBlend * 0.16 + kick * 0.22, -0.14, 0);
-
-    // Left arm (support hand reaching across chest to grip the M-LOK handguard / vertical foregrip)
-    this.leftArmPivot.rotation.set(
-      -1.02 - aimBlend * 0.28 - strideSwing * 0.1 + kick * 0.24,
-      0.52,
-      0.16
-    );
-    this.leftForearmPivot.rotation.set(-0.52 - aimBlend * 0.14, 0.24, -0.12);
-
-    // Rifle orientation aligned toward target
-    this.rifleGroup.rotation.set(0.58 - aimBlend * 0.42 - kick * 0.32, 0.12, 0.05);
-  }
-
-  public takeDamage(amount: number): boolean {
-    if (this.state !== 'CHASING') return false;
-    this.hp -= amount;
-    this.hitFlashTimer = 0.12;
-    this.setFlashColor(true);
-
-    if (this.hp <= 0) {
-      this.hp = 0;
-      this.state = 'DYING';
-      this.deathTimer = 0;
-      this.muzzleFlashMesh.visible = false;
-      return true;
-    }
-    return false;
-  }
-
-  private setFlashColor(flashing: boolean): void {
-    for (let i = 0; i < this.bodyMeshes.length; i++) {
-      const mat = this.bodyMeshes[i].material as THREE.MeshStandardMaterial;
-      if (flashing) {
-        mat.color.setHex(0xff2222);
-        mat.emissive.setHex(0x990000);
-        mat.emissiveIntensity = 0.85;
-      } else {
-        mat.color.setHex(this.originalColors[i]);
-        mat.emissive.setHex(this.originalEmissives[i]);
-        mat.emissiveIntensity = this.originalEmissiveIntensities[i];
-      }
-    }
-  }
-
-  public update(
-    dt: number,
-    playerPos: THREE.Vector3,
-    map: MossyHollowMap,
-    otherEnemies: Enemy[],
-    onAttackPlayer: (damage: number, enemyPos: THREE.Vector3) => void
-  ): void {
-    this.idleTime += dt;
-
-    if (this.hitFlashTimer > 0) {
-      this.hitFlashTimer -= dt;
-      if (this.hitFlashTimer <= 0) {
-        this.setFlashColor(false);
-      }
-    }
-
-    if (this.muzzleFlashTimer > 0) {
-      this.muzzleFlashTimer -= dt;
-      this.muzzleFlashMesh.rotation.z += dt * 28;
-      if (this.muzzleFlashTimer <= 0) {
-        this.muzzleFlashMesh.visible = false;
-      }
-    }
-
-    if (this.recoilKick > 0) {
-      this.recoilKick = Math.max(0, this.recoilKick - dt * 5.5);
-    }
-
-    if (this.state === 'DYING') {
-      this.deathTimer += dt;
-      const progress = Math.min(1, this.deathTimer / 0.55);
-      const ease = 1 - Math.pow(1 - progress, 2);
-      // Realistic tactical collapse: knees buckle first while torso folds backward
-      this.group.rotation.x = -ease * (Math.PI * 0.48);
-      this.pelvisGroup.position.y = THREE.MathUtils.lerp(0.92, 0.32, ease);
-      this.leftShinPivot.rotation.x = ease * 1.15;
-      this.rightShinPivot.rotation.x = ease * 0.95;
-      this.headPivot.rotation.x = ease * 0.45;
-      if (this.deathTimer >= 0.75) {
-        this.state = 'DEAD';
-      }
-      return;
-    }
-
-    if (this.state === 'DEAD') return;
-
-    if (this.attackCooldown > 0) {
-      this.attackCooldown -= dt;
-    }
-
-    const dxToPlayer = playerPos.x - this.group.position.x;
-    const dzToPlayer = playerPos.z - this.group.position.z;
-    const distToPlayer = Math.hypot(dxToPlayer, dzToPlayer);
-
-    // Refresh A* waypoint every 0.45s when far or obstructed by water/slope
-    this.pathTimer -= dt;
-    if (this.pathTimer <= 0) {
-      this.pathTimer = 0.45;
-      if (distToPlayer > 14) {
-        const wp = map.findNextWaypoint(
-          this.group.position.x,
-          this.group.position.z,
-          playerPos.x,
-          playerPos.z
-        );
-        this.waypointX = wp.x;
-        this.waypointZ = wp.z;
-      } else {
-        this.waypointX = playerPos.x;
-        this.waypointZ = playerPos.z;
-      }
-    }
-
-    _vec3A.set(
-      this.waypointX - this.group.position.x,
-      0,
-      this.waypointZ - this.group.position.z
-    );
-    const wpLen = _vec3A.length();
-    if (wpLen > 0.001) _vec3A.divideScalar(wpLen);
-
-    // Face movement direction or player smoothly
-    const lookAngle = Math.atan2(dxToPlayer, dzToPlayer);
-    this.group.rotation.y = lookAngle;
-
-    // Subtle vertical head tracking toward player elevation
-    const dyToPlayer = playerPos.y - (this.group.position.y + 1.6);
-    const pitchToPlayer = THREE.MathUtils.clamp(
-      Math.atan2(dyToPlayer, Math.max(1.0, distToPlayer)),
-      -0.45,
-      0.45
-    );
-    this.headPivot.rotation.x = THREE.MathUtils.damp(
-      this.headPivot.rotation.x,
-      -pitchToPlayer * 0.65,
-      10,
-      dt
-    );
-
-    const stopRange = 2.25;
-    if (distToPlayer > stopRange) {
-      _vec3B.copy(_vec3A);
-
-      // Repel from nearby trees, rocks, and structure walls via spatial grid
-      const nearby = map.getNearbyColliders(this.group.position.x, this.group.position.z);
-      for (let i = 0; i < nearby.length; i++) {
-        const c = nearby[i];
-        if (c.type === 'cylinder') {
-          const rx = this.group.position.x - c.x;
-          const rz = this.group.position.z - c.z;
-          const d = Math.hypot(rx, rz);
-          const avoidR = c.r + 1.4;
-          if (d < avoidR && d > 0.001) {
-            _vec3B.x += (rx / d) * 1.5;
-            _vec3B.z += (rz / d) * 1.5;
-          }
-        } else if (!c.isRamp) {
-          const rx = this.group.position.x - c.cx;
-          const rz = this.group.position.z - c.cz;
-          const reachX = c.w * 0.5 + 1.2;
-          const reachZ = c.d * 0.5 + 1.2;
-          if (Math.abs(rx) < reachX && Math.abs(rz) < reachZ) {
-            _vec3B.x += (rx / reachX) * 1.3;
-            _vec3B.z += (rz / reachZ) * 1.3;
-          }
-        }
-      }
-
-      // Separation from sibling enemies
-      for (let i = 0; i < otherEnemies.length; i++) {
-        const other = otherEnemies[i];
-        if (other === this || other.state !== 'CHASING') continue;
-        const sx = this.group.position.x - other.group.position.x;
-        const sz = this.group.position.z - other.group.position.z;
-        const dSq = sx * sx + sz * sz;
-        if (dSq < 1.8 && dSq > 0.0001) {
-          const d = Math.sqrt(dSq);
-          _vec3B.x += (sx / d) * 1.2;
-          _vec3B.z += (sz / d) * 1.2;
-        }
-      }
-
-      _vec3B.normalize();
-
-      // Sprint boost when closing long outdoor valley distances (> 28u)
-      const isSprinting = distToPlayer > 28;
-      const effectiveSpeed = isSprinting ? this.speed * 1.35 : this.speed;
-
-      const prevX = this.group.position.x;
-      const prevZ = this.group.position.z;
-
-      this.group.position.x += _vec3B.x * effectiveSpeed * dt;
-      this.resolveEnemyCollision(nearby, 'x');
-
-      this.group.position.z += _vec3B.z * effectiveSpeed * dt;
-      this.resolveEnemyCollision(nearby, 'z');
-
-      // Avoid deep water (depth > 1.2) and steep slopes > 40° (unless walking on a bridge/deck)
-      const nextTerrainY = map.getHeightAt(this.group.position.x, this.group.position.z);
-      const nextH = map.getSupportHeightAt(
-        this.group.position.x,
-        this.group.position.z,
-        this.group.position.y
-      );
-      const onStructure = nextH > nextTerrainY + 0.12;
-      const nextSlope = onStructure
-        ? 0
-        : map.getSlopeAt(this.group.position.x, this.group.position.z);
-      if (nextH < -1.15 || nextSlope > 42) {
-        this.group.position.x = prevX;
-        this.group.position.z = prevZ;
-      } else {
-        this.group.position.y = THREE.MathUtils.damp(this.group.position.y, nextH, 16, dt);
-      }
-
-      const limit = CONFIG.HALF_SIZE - 5.0;
-      this.group.position.x = THREE.MathUtils.clamp(this.group.position.x, -limit, limit);
-      this.group.position.z = THREE.MathUtils.clamp(this.group.position.z, -limit, limit);
-
-      // Articulated multi-joint combat stride (hip swing + natural knee flexion + pelvis bob)
-      this.walkCycle += dt * effectiveSpeed * 2.15;
-      const phase = this.walkCycle;
-      const strideAmp = isSprinting ? 0.68 : 0.54;
-      const leftHip = Math.sin(phase) * strideAmp;
-      const rightHip = -leftHip;
-
-      // Knees bend backward (positive rotation.x) during forward recovery & push-off
-      const leftKnee = Math.max(0, -Math.cos(phase + 0.35)) * (isSprinting ? 1.05 : 0.82) + 0.08;
-      const rightKnee = Math.max(0, Math.cos(phase + 0.35)) * (isSprinting ? 1.05 : 0.82) + 0.08;
-
-      this.leftLegPivot.rotation.x = leftHip;
-      this.rightLegPivot.rotation.x = rightHip;
-      this.leftShinPivot.rotation.x = leftKnee;
-      this.rightShinPivot.rotation.x = rightKnee;
-
-      // Pelvis vertical stride bounce & counter-twist
-      this.pelvisGroup.position.y = 0.91 - Math.abs(Math.cos(phase)) * 0.045;
-      this.pelvisGroup.rotation.y = Math.sin(phase) * 0.08;
-
-      // Forward combat lean & counter-rotating shoulders
-      const aimFactor = distToPlayer < 16 ? 1.0 - THREE.MathUtils.clamp((distToPlayer - 3) / 13, 0, 1) : 0;
-      this.upperBodyPivot.rotation.x = isSprinting ? 0.22 : 0.12;
-      this.upperBodyPivot.rotation.y = -Math.sin(phase) * 0.09;
-
-      this.applyTacticalRiflePose(Math.sin(phase), aimFactor);
-    } else {
-      // Tactical firing stance when engaged at close range
-      this.leftLegPivot.rotation.x = THREE.MathUtils.damp(this.leftLegPivot.rotation.x, -0.18, 10, dt);
-      this.rightLegPivot.rotation.x = THREE.MathUtils.damp(this.rightLegPivot.rotation.x, 0.22, 10, dt);
-      this.leftShinPivot.rotation.x = THREE.MathUtils.damp(this.leftShinPivot.rotation.x, 0.24, 10, dt);
-      this.rightShinPivot.rotation.x = THREE.MathUtils.damp(this.rightShinPivot.rotation.x, 0.28, 10, dt);
-      this.pelvisGroup.position.y = THREE.MathUtils.damp(
-        this.pelvisGroup.position.y,
-        0.87 + Math.sin(this.idleTime * 2.6) * 0.012,
-        10,
-        dt
-      );
-      this.pelvisGroup.rotation.y = THREE.MathUtils.damp(this.pelvisGroup.rotation.y, -0.22, 10, dt);
-      this.upperBodyPivot.rotation.x = THREE.MathUtils.damp(this.upperBodyPivot.rotation.x, 0.08, 10, dt);
-      this.upperBodyPivot.rotation.y = THREE.MathUtils.damp(this.upperBodyPivot.rotation.y, 0.22, 10, dt);
-
-      if (this.attackCooldown <= 0) {
-        this.attackCooldown = 1.15;
-        this.recoilKick = 1.0;
-        this.muzzleFlashTimer = 0.075;
-        this.muzzleFlashMesh.visible = true;
-        onAttackPlayer(12, this.group.position);
-      }
-
-      this.applyTacticalRiflePose(0, 1.0);
-    }
-  }
-
-  private resolveEnemyCollision(nearby: MapCollider[], axis: 'x' | 'z'): void {
-    const feetY = this.group.position.y + 0.2;
-    const headY = this.group.position.y + 1.8;
-
-    for (let i = 0; i < nearby.length; i++) {
-      const c = nearby[i];
-      if (headY < c.minY || feetY > c.maxY - 0.1) continue;
-
-      if (c.type === 'cylinder') {
-        const dx = this.group.position.x - c.x;
-        const dz = this.group.position.z - c.z;
-        const dSq = dx * dx + dz * dz;
-        const minR = this.radius + c.r;
-        if (dSq < minR * minR && dSq > 0.0001) {
-          const d = Math.sqrt(dSq);
-          this.group.position.x += (dx / d) * (minR - d);
-          this.group.position.z += (dz / d) * (minR - d);
-        }
-      } else if (!c.isRamp) {
-        if (c.yaw) {
-          const dx = this.group.position.x - c.cx;
-          const dz = this.group.position.z - c.cz;
-          const cosY = Math.cos(c.yaw);
-          const sinY = Math.sin(c.yaw);
-          const lx = dx * cosY - dz * sinY;
-          const lz = dx * sinY + dz * cosY;
-          const hw = c.w * 0.5;
-          const hd = c.d * 0.5;
-          const clampedX = THREE.MathUtils.clamp(lx, -hw, hw);
-          const clampedZ = THREE.MathUtils.clamp(lz, -hd, hd);
-          const diffX = lx - clampedX;
-          const diffZ = lz - clampedZ;
-          const distSq = diffX * diffX + diffZ * diffZ;
-          if (distSq < this.radius * this.radius && distSq > 0.00001) {
-            const dist = Math.sqrt(distSq);
-            const overlap = this.radius - dist;
-            const pushLx = (diffX / dist) * overlap;
-            const pushLz = (diffZ / dist) * overlap;
-            this.group.position.x += pushLx * cosY + pushLz * sinY;
-            this.group.position.z += -pushLx * sinY + pushLz * cosY;
-          }
-        } else if (
-          this.group.position.x + this.radius > c.minX &&
-          this.group.position.x - this.radius < c.maxX &&
-          this.group.position.z + this.radius > c.minZ &&
-          this.group.position.z - this.radius < c.maxZ
-        ) {
-          if (axis === 'x') {
-            this.group.position.x =
-              this.group.position.x < c.cx ? c.minX - this.radius : c.maxX + this.radius;
-          } else {
-            this.group.position.z =
-              this.group.position.z < c.cz ? c.minZ - this.radius : c.maxZ + this.radius;
-          }
-        }
-      }
-    }
-  }
-
-  public dispose(scene: THREE.Scene): void {
-    scene.remove(this.group);
-    const disposedMats = new Set<THREE.Material>();
-    this.bodyMeshes.forEach((m) => {
-      m.geometry.dispose();
-      const mat = m.material as THREE.Material;
-      if (!disposedMats.has(mat)) {
-        disposedMats.add(mat);
-        mat.dispose();
-      }
-    });
-    this.muzzleFlashMesh.geometry.dispose();
-    (this.muzzleFlashMesh.material as THREE.Material).dispose();
-    this.bodyMeshes = [];
-  }
-}
+// 4. ENEMY OPERATOR: see ./Enemy.ts (model, rig, animation and AI)
 
 // ============================================================================
 // 5. PICKUP MANAGER (8 Landmark Pads with 60s Respawn + Combat Drops)
@@ -3459,6 +2301,14 @@ export class FpsGameEngine {
   private damageAngleTimer = 0;
 
   private raycaster = new THREE.Raycaster();
+  private post!: PostFX;
+  private readonly resScaler = new ResolutionScaler();
+  private basePixelRatio = 1;
+  private skyEnvTarget: THREE.WebGLRenderTarget | null = null;
+  /** Once the player picks a preset, the engine never changes it on its own. */
+  private userPickedQuality = false;
+  private slowFrameTime = 0;
+  private shadowFrame = 0;
   private frameId = 0;
   private isDisposed = false;
   private titleOrbitAngle = 0;
@@ -3467,16 +2317,25 @@ export class FpsGameEngine {
     this.container = container;
     this.onHudUpdate = onHudUpdate;
 
-    // 1. Software WebGL detection
+    // 1. Software WebGL detection (and GPU name for the default quality)
+    let gpuName = '';
     this.isSoftwareGl = (() => {
       const gl = document.createElement('canvas').getContext('webgl2');
       if (!gl) return true;
       const ext = gl.getExtension('WEBGL_debug_renderer_info');
       const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
       const gpu = String(gl.getParameter(param));
+      gpuName = gpu;
       gl.getExtension('WEBGL_lose_context')?.loseContext();
       return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
     })();
+    // Integrated / mobile GPUs start on MEDIUM; LOW on software rendering.
+    // (Players can still pick any preset; auto-downgrade handles the rest.)
+    if (this.isSoftwareGl) {
+      this.quality = 'LOW';
+    } else if (/Intel|UHD|Iris|Mali|Adreno|PowerVR|Radeon\(TM\) Graphics|Vega \d+ Graphics/i.test(gpuName)) {
+      this.quality = 'MEDIUM';
+    }
 
     // 2. Renderer setup
     this.renderer = new THREE.WebGLRenderer({
@@ -3486,7 +2345,8 @@ export class FpsGameEngine {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
-    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    this.basePixelRatio = this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2);
+    this.renderer.setPixelRatio(this.basePixelRatio);
     this.renderer.setSize(
       container.clientWidth || window.innerWidth,
       container.clientHeight || window.innerHeight
@@ -3524,6 +2384,16 @@ export class FpsGameEngine {
     this.setupLighting();
     this.initPools();
 
+    this.post = new PostFX(
+      this.renderer,
+      this.scene,
+      this.camera,
+      this.viewmodelScene,
+      this.viewmodelCamera,
+      !this.isSoftwareGl
+    );
+    this.post.configure(this.quality, w, h, this.basePixelRatio);
+
     this.weapon = new Weapon(this.viewmodelCamera);
     this.pickupManager = new PickupManager(this.scene);
 
@@ -3536,7 +2406,9 @@ export class FpsGameEngine {
 
   private setupLighting(): void {
     // 1. Sky-to-Meadow Golden-Hour Hemisphere Fill (Cool twilight-azure zenith + warm mossy-amber earth bounce)
-    const hemi = new THREE.HemisphereLight(0x8ec5ea, 0x5c4732, 1.05);
+    // Reduced from 1.05: the sky-derived environment map now supplies most of
+    // the ambient sky light, so this is only a soft directional sky/ground tint.
+    const hemi = new THREE.HemisphereLight(0x8ec5ea, 0x5c4732, 0.5);
     hemi.position.set(0, 75, 0);
     this.scene.add(hemi);
 
@@ -3556,18 +2428,18 @@ export class FpsGameEngine {
     this.dirLight.shadow.camera.bottom = -d;
     this.dirLight.shadow.camera.near = 2;
     this.dirLight.shadow.camera.far = 165;
-    this.dirLight.shadow.bias = -0.00025;
-    this.dirLight.shadow.normalBias = 0.018;
+    this.dirLight.shadow.bias = -0.0002;
+    this.dirLight.shadow.normalBias = 0.022;
     this.scene.add(this.dirLight);
     this.scene.add(this.dirLight.target);
 
     // 3. Secondary Atmospheric Rim / Sky-Bounce Fill Light (opposite sun azimuth for 3D silhouette separation)
-    const rimFillLight = new THREE.DirectionalLight(0x93c5fd, 0.62);
+    const rimFillLight = new THREE.DirectionalLight(0x93c5fd, 0.32);
     rimFillLight.position.set(-55, 28, 60);
     this.scene.add(rimFillLight);
 
     // Mirror primary world lighting in the dedicated Viewmodel Scene so arms & ACR match valley lighting
-    const vmHemi = new THREE.HemisphereLight(0x8ec5ea, 0x5c4732, 1.05);
+    const vmHemi = new THREE.HemisphereLight(0x8ec5ea, 0x5c4732, 0.5);
     vmHemi.position.set(0, 75, 0);
     this.viewmodelScene.add(vmHemi);
 
@@ -3576,7 +2448,7 @@ export class FpsGameEngine {
     this.viewmodelScene.add(this.vmDirLight);
     this.viewmodelScene.add(this.vmDirLight.target);
 
-    const vmRimLight = new THREE.DirectionalLight(0x93c5fd, 0.62);
+    const vmRimLight = new THREE.DirectionalLight(0x93c5fd, 0.32);
     vmRimLight.position.set(-55, 28, 60);
     this.viewmodelScene.add(vmRimLight);
 
@@ -3594,14 +2466,65 @@ export class FpsGameEngine {
     this.scene.add(outpostLanternLight);
   }
 
-  public setQuality(preset: QualityPreset): void {
+  public setQuality(preset: QualityPreset, auto = false): void {
+    if (!auto) this.userPickedQuality = true;
     this.quality = preset;
     this.camera.far = 650;
     this.camera.updateProjectionMatrix();
+
+    // Shadow map resolution follows the preset (it used to stay at the startup size).
+    const mapSize = CONFIG.QUALITY[preset].shadowMapSize;
+    if (this.dirLight.shadow.mapSize.x !== mapSize) {
+      this.dirLight.shadow.mapSize.set(mapSize, mapSize);
+      this.dirLight.shadow.map?.dispose();
+      this.dirLight.shadow.map = null as unknown as THREE.WebGLRenderTarget;
+    }
+    const w = this.container.clientWidth || window.innerWidth;
+    const h = this.container.clientHeight || window.innerHeight;
+    this.post.configure(preset, w, h, this.renderer.getPixelRatio());
     if (this.map) {
       this.map.setQuality(preset);
     }
     this.emitHud();
+  }
+
+  /**
+   * Image-based lighting from the actual sky: the golden-hour sky dome plus a
+   * dark ground disc are baked into a PMREM environment map, replacing the
+   * indoor RoomEnvironment so reflections and ambient light match the outdoors.
+   */
+  private buildSkyEnvironment(): void {
+    const sky = this.map.getSkyDome();
+    if (!sky) return;
+    const envScene = new THREE.Scene();
+    // Bake the sky WITHOUT the sun disc and its tight halo: the directional
+    // light already is the sun. Keeping it in the environment double-counts it
+    // and puts a second, HDR-hot sun reflection on every leaf (white sparkles).
+    const envSkyMat = (sky.material as THREE.ShaderMaterial).clone();
+    envSkyMat.fragmentShader = envSkyMat.fragmentShader
+      .replace('skyCol += vec3(1.00, 0.88, 0.62) * aureole;', '')
+      .replace('skyCol += vec3(1.25, 1.16, 0.96) * sunDisk;', '');
+    const skyCopy = new THREE.Mesh(sky.geometry, envSkyMat);
+    envScene.add(skyCopy);
+    const groundGeo = new THREE.CircleGeometry(370, 32);
+    const groundMat = new THREE.MeshBasicMaterial({ color: 0x3a4529 });
+    const ground = new THREE.Mesh(groundGeo, groundMat);
+    ground.rotation.x = -Math.PI / 2;
+    ground.position.y = -4;
+    envScene.add(ground);
+
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    const target = pmrem.fromScene(envScene, 0.02, 0.1, 1000);
+    pmrem.dispose();
+    groundGeo.dispose();
+    groundMat.dispose();
+    envSkyMat.dispose();
+
+    const old = this.scene.environment;
+    this.scene.environment = target.texture;
+    this.viewmodelScene.environment = target.texture;
+    old?.dispose();
+    this.skyEnvTarget = target;
   }
 
   public toggleDebug(): void {
@@ -3636,12 +2559,19 @@ export class FpsGameEngine {
 
         this.map = new MossyHollowMap(this.scene, this.seed, this.quality, this.isSoftwareGl);
         this.map.colliderDebugGroup.visible = this.debugMode;
+        if (!this.skyEnvTarget) this.buildSkyEnvironment();
 
-        this.player.reset(this.map);
-        this.pickupManager.reset(this.map);
-
-        if (this.state === 'PLAYING') {
+        // A new map always means a new match: old enemies, waves and score
+        // belong to the old terrain. Paused stays paused (on the fresh match).
+        if (this.state === 'PLAYING' || this.state === 'PAUSED') {
           this.resetMatch();
+        } else {
+          for (const e of this.enemies) {
+            e.dispose(this.scene);
+          }
+          this.enemies = [];
+          this.player.reset(this.map);
+          this.pickupManager.reset(this.map);
         }
 
         if (!this.isSoftwareGl) {
@@ -3885,6 +2815,7 @@ export class FpsGameEngine {
       tr.mesh.position.copy(muzzlePos);
       tr.mesh.lookAt(targetPoint);
       tr.mesh.scale.set(1, 1, Math.min(dist, 95));
+      (tr.mesh.material as THREE.MeshBasicMaterial).color.setHex(0xfef08a);
       (tr.mesh.material as THREE.MeshBasicMaterial).opacity = 0.85;
       tr.mesh.visible = true;
     }
@@ -4147,9 +3078,14 @@ export class FpsGameEngine {
       const sz = THREE.MathUtils.clamp(baseSpot.z + jitterZ, -110, 110);
       const sy = this.map.getSupportHeightAt(sx, sz, 10);
 
-      const enemy = new Enemy(this.scene, new THREE.Vector3(sx, sy, sz), speed, this.isSoftwareGl);
+      // Squad mix: mostly riflemen, plus assaulters who push and flankers who swing wide.
+      const role = i % 3 === 1 ? 'assault' : i % 3 === 2 ? 'flanker' : 'rifleman';
+      const skill = Math.min(1, 0.32 + (waveNum - 1) * 0.07 + Math.random() * 0.1);
+      const enemy = new Enemy(this.scene, new THREE.Vector3(sx, sy, sz), speed, this.isSoftwareGl, role, skill);
       this.enemies.push(enemy);
     }
+    // More enemies may shoot at once in later waves (2 → 4).
+    Enemy.maxConcurrentShooters = Math.min(4, 2 + Math.floor((waveNum - 1) / 3));
 
     this.waveBannerText = `WAVE ${waveNum} — ${count} HOSTILES INBOUND`;
     this.waveBannerTimer = 2.6;
@@ -4176,24 +3112,57 @@ export class FpsGameEngine {
       this.raycaster.setFromCamera(_rayOrigin, this.camera);
     }
 
-    const targets: THREE.Object3D[] = [
-      this.map.waterMesh,
-      ...this.map.shootables,
-    ];
+    // Terrain and water are hit analytically (heightfield ray-march + water
+    // plane) instead of testing their ~165k + 32k triangles one by one on
+    // every shot. Everything else is only ray-tested up to that ground hit.
+    const groundHit = this.intersectGround(this.raycaster.ray, 400);
+
+    const targets = this.shotTargets;
+    targets.length = 0;
+    for (let i = 0; i < this.map.shootables.length; i++) {
+      const o = this.map.shootables[i];
+      if (o !== this.map.terrainMesh) targets.push(o);
+    }
     for (let i = 0; i < this.enemies.length; i++) {
-      if (this.enemies[i].state === 'CHASING') {
+      // Skip enemies hidden by distance culling: they can't be seen, so they
+      // shouldn't be hittable through the fog either.
+      if (this.enemies[i].state === 'CHASING' && this.enemies[i].group.visible) {
         targets.push(this.enemies[i].group);
       }
     }
 
-    const intersects = this.raycaster.intersectObjects(targets, true);
-    if (intersects.length > 0) {
-      const hit = intersects[0];
+    this.raycaster.far = groundHit ? groundHit.distance : 400;
+    this.shotHits.length = 0;
+    this.raycaster.intersectObjects(targets, true, this.shotHits);
+    this.raycaster.far = Infinity;
+    const objectHit = this.shotHits.length > 0 ? this.shotHits[0] : null;
+
+    {
+      const endPoint = objectHit ? objectHit.point : groundHit ? groundHit.point : null;
+      const hitEnemy = objectHit ? ((objectHit.object.userData as { enemy?: Enemy }).enemy ?? null) : null;
+      _vec3C.copy(this.raycaster.ray.origin).addScaledVector(this.raycaster.ray.direction, 90);
+      this.notifyNearMisses(this.raycaster.ray.origin, endPoint ?? _vec3C, hitEnemy);
+    }
+
+    if (objectHit || groundHit) {
+      const hit = (objectHit ?? groundHit)!;
       this.spawnShotBallistics(hit.point);
 
-      const normal = hit.face
-        ? hit.face.normal.clone().transformDirection(hit.object.matrixWorld)
-        : new THREE.Vector3(0, 1, 0);
+      let normal: THREE.Vector3;
+      if (objectHit && objectHit.face) {
+        normal = objectHit.face.normal.clone();
+        // Instanced rocks/trees: apply the per-instance rotation too.
+        const inst = objectHit.object as THREE.InstancedMesh;
+        if (objectHit.instanceId !== undefined && inst.isInstancedMesh) {
+          inst.getMatrixAt(objectHit.instanceId, _instMatrix);
+          normal.transformDirection(_instMatrix);
+        }
+        normal.transformDirection(objectHit.object.matrixWorld);
+      } else if (groundHit) {
+        normal = groundHit.normal.clone();
+      } else {
+        normal = new THREE.Vector3(0, 1, 0);
+      }
 
       const userData = hit.object.userData as { enemy?: Enemy; isHead?: boolean };
       if (userData && userData.enemy) {
@@ -4218,7 +3187,7 @@ export class FpsGameEngine {
           age: 0,
         });
 
-        const killed = enemy.takeDamage(damage);
+        const killed = enemy.takeDamage(damage, this.camera.position, isHeadshot);
         if (killed) {
           this.kills++;
           if (isHeadshot) this.headshots++;
@@ -4242,6 +3211,139 @@ export class FpsGameEngine {
     }
   }
 
+  private snapShadowCenter(center: THREE.Vector3, out: THREE.Vector3): void {
+    const cam = this.dirLight.shadow.camera;
+    const texel = (cam.right - cam.left) / this.dirLight.shadow.mapSize.x;
+    // Light basis (sun direction is fixed: 60, 36, -71)
+    _sunDir.set(60, 36, -71).normalize();
+    _sunRight.crossVectors(_worldUp, _sunDir).normalize();
+    _sunUp.crossVectors(_sunDir, _sunRight).normalize();
+    const r = Math.round(center.dot(_sunRight) / texel) * texel;
+    const u = Math.round(center.dot(_sunUp) / texel) * texel;
+    const f = center.dot(_sunDir);
+    out.copy(_sunRight).multiplyScalar(r).addScaledVector(_sunUp, u).addScaledVector(_sunDir, f);
+  }
+
+  private hurtSoundCooldown = 0;
+
+  private onEnemyHitPlayer = (dmg: number, attackerPos: THREE.Vector3): void => {
+    if (this.state !== 'PLAYING') return;
+    this.player.hp = Math.max(0, this.player.hp - dmg);
+    this.damageFlash = Math.min(1, this.damageFlash + 0.45);
+    if (!this.lastAttackerPos) this.lastAttackerPos = new THREE.Vector3();
+    this.lastAttackerPos.copy(attackerPos);
+    this.damageAngleTimer = 1.1;
+    // Bursts land several rounds quickly: one grunt per burst, not per bullet
+    const now = this.clock.elapsedTime;
+    if (now > this.hurtSoundCooldown) {
+      this.hurtSoundCooldown = now + 0.25;
+      this.audio.playHurt();
+    }
+    this.triggerGamepadRumble(140, 0.8, 0.45);
+
+    if (this.player.hp <= 0) {
+      this.state = 'GAMEOVER';
+      this.isMouseDown = false;
+      this.clearScopeInput();
+      if (document.pointerLockElement) {
+        document.exitPointerLock();
+      }
+      this.emitHud();
+    }
+  };
+
+  /** Every enemy round: tracer from their muzzle plus a distance-attenuated gunshot. */
+  private onEnemyShot = (from: THREE.Vector3, to: THREE.Vector3, _hit: boolean): void => {
+    this.spawnTracer(from, to, 0xffb35c, 0.09);
+    const dx = from.x - this.player.position.x;
+    const dz = from.z - this.player.position.z;
+    const dist = Math.hypot(dx, dz);
+    // Pan by the shooter's bearing relative to where the player is looking
+    const rightX = Math.cos(this.player.yaw);
+    const rightZ = -Math.sin(this.player.yaw);
+    const pan = dist > 0.01 ? THREE.MathUtils.clamp((dx * rightX + dz * rightZ) / dist, -1, 1) : 0;
+    this.audio.playEnemyShot(dist, pan);
+  };
+
+  /** Generic pooled tracer between two world points. */
+  private spawnTracer(from: THREE.Vector3, to: THREE.Vector3, color: number, life: number): void {
+    const dist = from.distanceTo(to);
+    if (dist < 1.2) return;
+    const tr = this.tracerPool[this.tracerIndex];
+    this.tracerIndex = (this.tracerIndex + 1) % this.tracerPool.length;
+    tr.active = true;
+    tr.life = 0;
+    tr.maxLife = life;
+    tr.mesh.position.copy(from);
+    tr.mesh.lookAt(to);
+    tr.mesh.scale.set(1, 1, Math.min(dist, 95));
+    const mat = tr.mesh.material as THREE.MeshBasicMaterial;
+    mat.color.setHex(color);
+    mat.opacity = 0.85;
+    tr.mesh.visible = true;
+  }
+
+  /** Player bullets passing within ~1.8 m of an enemy suppress them. */
+  private notifyNearMisses(origin: THREE.Vector3, end: THREE.Vector3, hitEnemy: Enemy | null): void {
+    _vec3A.subVectors(end, origin);
+    const len = _vec3A.length();
+    if (len < 0.01) return;
+    _vec3A.divideScalar(len);
+    for (const e of this.enemies) {
+      if (e === hitEnemy || e.state !== 'CHASING') continue;
+      _vec3B.set(e.group.position.x, e.group.position.y + 1.2, e.group.position.z).sub(origin);
+      const t = THREE.MathUtils.clamp(_vec3B.dot(_vec3A), 0, len + 2);
+      _vec3B.addScaledVector(_vec3A, -t); // perpendicular offset from the bullet path
+      if (_vec3B.lengthSq() < 1.8 * 1.8) e.notifyNearMiss();
+    }
+  }
+
+  private readonly shotTargets: THREE.Object3D[] = [];
+  private readonly shotHits: THREE.Intersection[] = [];
+  private readonly groundHitResult = {
+    distance: 0,
+    point: new THREE.Vector3(),
+    normal: new THREE.Vector3(),
+    object: null as unknown as THREE.Object3D,
+  };
+
+  /**
+   * First hit of a ray with the terrain heightfield or the water surface,
+   * computed analytically (no triangle tests). Returns a shared object.
+   */
+  private intersectGround(ray: THREE.Ray, maxDist: number): typeof this.groundHitResult | null {
+    const map = this.map;
+    const tTerrain = map.intersectTerrain(ray.origin, ray.direction, maxDist);
+
+    // Water plane: only counts where the terrain is below the water line.
+    let tWater = -1;
+    if (ray.direction.y < -1e-4) {
+      const t = (CONFIG.WATER_LEVEL - ray.origin.y) / ray.direction.y;
+      if (t > 0 && t < maxDist && (tTerrain < 0 || t < tTerrain)) {
+        const wx = ray.origin.x + ray.direction.x * t;
+        const wz = ray.origin.z + ray.direction.z * t;
+        if (map.getHeightAt(wx, wz) < CONFIG.WATER_LEVEL) tWater = t;
+      }
+    }
+
+    const r = this.groundHitResult;
+    if (tWater > 0) {
+      r.distance = tWater;
+      r.point.copy(ray.origin).addScaledVector(ray.direction, tWater);
+      r.normal.set(0, 1, 0);
+      r.object = map.waterMesh;
+      return r;
+    }
+    if (tTerrain > 0) {
+      r.distance = tTerrain;
+      r.point.copy(ray.origin).addScaledVector(ray.direction, tTerrain);
+      map.getNormalAt(r.point.x, r.point.z, r.normal);
+      r.object = map.terrainMesh;
+      return r;
+    }
+    return null;
+  }
+
   public startGame(): void {
     this.audio.init();
     if (this.state === 'START' || this.state === 'GAMEOVER') {
@@ -4250,8 +3352,10 @@ export class FpsGameEngine {
     this.state = 'PLAYING';
     this.clock.getDelta();
     // Only request pointer lock for mouse/keyboard players — gamepad
-    // players look with the right stick and don't need it.
-    if (!this.gamepadConnected) {
+    // players look with the right stick and don't need it. This goes by the
+    // last device used, not "a pad is plugged in": an idle controller on the
+    // desk must not stop a mouse player from getting pointer lock.
+    if (this.lastInputDevice !== 'gamepad') {
       this.requestPointerLock();
     }
     this.emitHud();
@@ -4261,7 +3365,7 @@ export class FpsGameEngine {
     this.audio.init();
     this.state = 'PLAYING';
     this.clock.getDelta();
-    if (!this.gamepadConnected) {
+    if (this.lastInputDevice !== 'gamepad') {
       this.requestPointerLock();
     }
     this.emitHud();
@@ -4272,7 +3376,7 @@ export class FpsGameEngine {
     this.resetMatch();
     this.state = 'PLAYING';
     this.clock.getDelta();
-    if (!this.gamepadConnected) {
+    if (this.lastInputDevice !== 'gamepad') {
       this.requestPointerLock();
     }
     this.emitHud();
@@ -4283,6 +3387,7 @@ export class FpsGameEngine {
       e.dispose(this.scene);
     }
     this.enemies = [];
+    Enemy.resetSquad();
     this.floatingDamages = [];
 
     this.player.reset(this.map);
@@ -4314,12 +3419,31 @@ export class FpsGameEngine {
   private gamepadManager = new GamepadManager();
   private isModalActive = false;
   private gamepadMove = { x: 0, z: 0, sprint: false, jump: false };
+  /** Which device the player last used; decides pointer lock and auto-pause. */
+  private lastInputDevice: 'mouse' | 'gamepad' = 'mouse';
 
   public setModalActive(active: boolean): void {
     this.isModalActive = active;
     if (active) {
       this.clearScopeInput();
+      // Opening Settings or the Atlas mid-match must stop the match, or bots
+      // keep shooting (and can kill the player) behind the modal.
+      this.pauseGame();
     }
+  }
+
+  /** Pause a running match and release input. No-op outside PLAYING. */
+  public pauseGame(): void {
+    if (this.state !== 'PLAYING') return;
+    this.state = 'PAUSED';
+    this.keys = {};
+    this.isMouseDown = false;
+    this.isGamepadFireDown = false;
+    this.clearScopeInput();
+    if (document.pointerLockElement) {
+      document.exitPointerLock();
+    }
+    this.emitHud();
   }
 
   public getGamepadTelemetry(): GamepadTelemetry {
@@ -4376,7 +3500,16 @@ export class FpsGameEngine {
     this.gamepadLayout = pad ? pad.layout : null;
 
     if (wasConnected !== this.gamepadConnected) {
+      // Controller unplugged or out of battery mid-match: pause rather than
+      // leave the player standing still while bots attack.
+      if (!pad && this.lastInputDevice === 'gamepad') {
+        this.pauseGame();
+      }
       this.emitHud();
+    }
+
+    if (pad && GamepadManager.isActivelyUsed(pad)) {
+      this.lastInputDevice = 'gamepad';
     }
 
     if (!pad) {
@@ -4433,12 +3566,7 @@ export class FpsGameEngine {
     } else if (this.state === 'PLAYING') {
       // 1. Start / Options pauses game
       if (pad.justPressed.start) {
-        this.state = 'PAUSED';
-        this.clearScopeInput();
-        if (document.pointerLockElement) {
-          document.exitPointerLock();
-        }
-        this.emitHud();
+        this.pauseGame();
         return;
       }
 
@@ -4447,13 +3575,11 @@ export class FpsGameEngine {
         this.toggleDebug();
       }
 
-      // 3. D-Pad utilities: Left = Mute Audio, Right = New Seed (F4)
+      // 3. D-Pad Left = Mute Audio. (New Seed is only in the start/pause menus
+      // (Y): on a one-press combat button it wiped the match by accident.)
       if (pad.justPressed.dpadLeft) {
         this.audio.toggleMute();
         this.emitHud();
-      }
-      if (pad.justPressed.dpadRight) {
-        this.regenerateNewSeed();
       }
 
       // 4. Left Stick Analog Movement (deadzone & curve already applied in GamepadManager)
@@ -4607,6 +3733,8 @@ export class FpsGameEngine {
     window.addEventListener('keyup', this.onKeyUp);
     window.addEventListener('blur', this.onWindowBlur);
     window.addEventListener('focus', this.onWindowFocus);
+    document.addEventListener('visibilitychange', this.onVisibilityChange);
+    window.addEventListener('mousedown', this.onAnyMouseDown, true);
     window.addEventListener('resize', this.onResize);
     window.addEventListener('contextmenu', this.onContextMenu);
     window.addEventListener('wheel', this.onWheel, { passive: false });
@@ -4634,6 +3762,9 @@ export class FpsGameEngine {
   };
 
   private onKeyDown = (e: KeyboardEvent): void => {
+    this.lastInputDevice = 'mouse';
+    // While Settings/Atlas is open, keys belong to the menu, not the player.
+    if (this.isModalActive) return;
     this.keys[e.code] = true;
 
     // Section 11: F3 toggles debug overlay & collider outlines
@@ -4675,12 +3806,7 @@ export class FpsGameEngine {
         this.isScopeToggled = false;
         this.syncScopeState();
       } else if (e.code === 'Escape') {
-        this.state = 'PAUSED';
-        this.clearScopeInput();
-        if (document.pointerLockElement) {
-          document.exitPointerLock();
-        }
-        this.emitHud();
+        this.pauseGame();
       }
     }
   };
@@ -4693,23 +3819,31 @@ export class FpsGameEngine {
     this.keys = {};
     this.isMouseDown = false;
     this.clearScopeInput();
+    // Alt-tab, clicking another monitor, etc. pauses for every input device.
+    this.pauseGame();
+  };
+
+  private onVisibilityChange = (): void => {
+    if (document.hidden) this.pauseGame();
+  };
+
+  private onAnyMouseDown = (): void => {
+    this.lastInputDevice = 'mouse';
   };
 
   private onPointerLockChange = (): void => {
     if (!document.pointerLockElement && this.state === 'PLAYING') {
       if (this.isModalActive) return;
-      // Don't auto-pause when a gamepad is connected — gamepad players
-      // don't need pointer lock for camera look (they use the right stick).
-      if (this.gamepadConnected) return;
-      this.state = 'PAUSED';
-      this.keys = {};
-      this.isMouseDown = false;
-      this.clearScopeInput();
-      this.emitHud();
+      // Gamepad players look with the right stick and never had pointer lock.
+      if (this.lastInputDevice === 'gamepad') return;
+      this.pauseGame();
     }
   };
 
   private onMouseMove = (e: MouseEvent): void => {
+    if (Math.abs(e.movementX) + Math.abs(e.movementY) > 3) {
+      this.lastInputDevice = 'mouse';
+    }
     if (this.state !== 'PLAYING') return;
     if (
       document.pointerLockElement === this.renderer.domElement ||
@@ -4755,6 +3889,7 @@ export class FpsGameEngine {
     this.viewmodelCamera.aspect = w / h;
     this.viewmodelCamera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
+    this.post.setSize(w, h);
   };
 
   private afterDraw(cb: () => void): void {
@@ -4795,12 +3930,46 @@ export class FpsGameEngine {
 
       this.pollGamepad(dt);
       this.update(dt);
-      this.renderer.clear(true, true, true);
-      this.renderer.render(this.scene, this.camera);
-      if (this.weapon.group.visible) {
-        this.renderer.clearDepth();
-        this.renderer.render(this.viewmodelScene, this.viewmodelCamera);
+
+      // Adaptive resolution: trade a little sharpness for a steady frame rate.
+      if (!this.isSoftwareGl && this.resScaler.update(rawDt)) {
+        const pr = this.basePixelRatio * this.resScaler.scale;
+        this.renderer.setPixelRatio(pr);
+        const w = this.container.clientWidth || window.innerWidth;
+        const h = this.container.clientHeight || window.innerHeight;
+        this.renderer.setSize(w, h);
+        this.post.setPixelRatio(pr);
       }
+
+      // Still slow at minimum resolution for 4 s: step the preset down once
+      // (only if the player hasn't chosen a preset themselves).
+      if (!this.isSoftwareGl && !this.userPickedQuality && this.quality !== 'LOW') {
+        if (this.resScaler.scale <= 0.56 && this.resScaler.averageMs > 22 && rawDt < 0.25) {
+          this.slowFrameTime += rawDt;
+          if (this.slowFrameTime > 4) {
+            this.slowFrameTime = 0;
+            const lower: QualityPreset = this.quality === 'HIGH' ? 'MEDIUM' : 'LOW';
+            this.setQuality(lower, true);
+            this.resScaler.reset();
+            this.waveBannerText = `GRAPHICS SET TO ${lower} FOR SMOOTHER PLAY`;
+            this.waveBannerTimer = 2.5;
+          }
+        } else {
+          this.slowFrameTime = 0;
+        }
+      }
+
+      // Shadows: every frame on HIGH, every other frame on MEDIUM/LOW (the
+      // shadow pass redraws every caster; at 30 Hz the lag is not noticeable).
+      if (this.renderer.shadowMap.enabled) {
+        this.shadowFrame++;
+        this.renderer.shadowMap.autoUpdate = this.quality === 'HIGH';
+        if (!this.renderer.shadowMap.autoUpdate && this.shadowFrame % 2 === 0) {
+          this.renderer.shadowMap.needsUpdate = true;
+        }
+      }
+
+      this.post.render(this.weapon.group.visible);
 
       if (this.isSoftwareGl) {
         this.afterDraw(tick);
@@ -4906,12 +4075,11 @@ export class FpsGameEngine {
     this.map.update(dt, elapsed, this.player.position.x, this.player.position.z);
 
     // Update player-following directional shadow camera aligned with golden-hour sun (0.60, 0.36, -0.71)
-    this.dirLight.position.set(
-      this.player.position.x + 60,
-      this.player.position.y + 36,
-      this.player.position.z - 71
-    );
-    this.dirLight.target.position.copy(this.player.position);
+    // Snap the shadow frustum centre to whole shadow-map texels in light space,
+    // so shadow edges stay still instead of shimmering as the player walks.
+    this.snapShadowCenter(this.player.position, _vec3C);
+    this.dirLight.position.set(_vec3C.x + 60, _vec3C.y + 36, _vec3C.z - 71);
+    this.dirLight.target.position.copy(_vec3C);
     this.dirLight.target.updateMatrixWorld();
 
     this.vmDirLight.position.copy(this.dirLight.position);
@@ -4927,23 +4095,7 @@ export class FpsGameEngine {
     let aliveCount = 0;
     for (let i = this.enemies.length - 1; i >= 0; i--) {
       const e = this.enemies[i];
-      e.update(dt, this.player.position, this.map, this.enemies, (dmg, attackerPos) => {
-        this.player.hp = Math.max(0, this.player.hp - dmg);
-        this.damageFlash = 0.85;
-        this.lastAttackerPos = attackerPos.clone();
-        this.damageAngleTimer = 1.1;
-        this.audio.playHurt();
-        this.triggerGamepadRumble(180, 0.88, 0.5);
-
-        if (this.player.hp <= 0) {
-          this.state = 'GAMEOVER';
-          this.isMouseDown = false;
-          this.clearScopeInput();
-          if (document.pointerLockElement) {
-            document.exitPointerLock();
-          }
-        }
-      });
+      e.update(dt, this.player.position, this.map, this.enemies, this.onEnemyHitPlayer, this.onEnemyShot);
 
       if (e.state === 'DEAD') {
         e.dispose(this.scene);
@@ -4989,8 +4141,17 @@ export class FpsGameEngine {
       if (this.waveBannerTimer <= 0) this.waveBannerText = null;
     }
 
-    this.emitHud();
+    // The HUD is a React tree: re-rendering it every frame (60–144 Hz) costs
+    // main-thread time that the renderer needs. 30 Hz is visually identical for
+    // counters and bars. Events (hits, reloads, pause...) still emit at once.
+    this.hudAccum += dt;
+    if (this.hudAccum >= 1 / 30) {
+      this.hudAccum = 0;
+      this.emitHud();
+    }
   }
+
+  private hudAccum = 0;
 
   public emitHud(): void {
     const w = this.container.clientWidth || window.innerWidth;
@@ -5118,6 +4279,8 @@ export class FpsGameEngine {
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
     window.removeEventListener('blur', this.onWindowBlur);
+    document.removeEventListener('visibilitychange', this.onVisibilityChange);
+    window.removeEventListener('mousedown', this.onAnyMouseDown, true);
     window.removeEventListener('focus', this.onWindowFocus);
     window.removeEventListener('resize', this.onResize);
     window.removeEventListener('contextmenu', this.onContextMenu);
@@ -5132,7 +4295,14 @@ export class FpsGameEngine {
     if (this.map) {
       this.map.dispose(this.scene);
     }
+    for (const e of this.enemies) e.dispose(this.scene);
+    this.enemies = [];
+    this.post.dispose();
+    this.skyEnvTarget?.dispose();
+    this.audio.dispose();
     this.renderer.dispose();
+    // Free the WebGL context now (dev hot reloads otherwise pile up contexts).
+    this.renderer.forceContextLoss();
     if (this.renderer.domElement.parentNode) {
       this.renderer.domElement.parentNode.removeChild(this.renderer.domElement);
     }

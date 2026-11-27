@@ -7,7 +7,9 @@
  * 1. Active polling & background detection without requiring gamepadconnected events.
  * 2. Automatic normalization of W3C 'standard' vs Linux evdev / joydev raw layouts:
  *    - Standard: LX=axes[0], LY=axes[1], RX=axes[2], RY=axes[3], LT=b6, RT=b7.
- *    - Linux Raw: LX=axes[0], LY=axes[1], LT=axes[2], RX=axes[3], RY=axes[4], RT=axes[5], Hat=axes[6..7].
+ *    - Linux Raw (Linux desktop only): LX=axes[0], LY=axes[1], LT=axes[2], RX=axes[3], RY=axes[4],
+ *      RT=axes[5], Hat=axes[6..7]; buttons Back=6, Start=7, Guide=8, L3=9, R3=10.
+ *    - Custom (any other non-standard pad): sticks/triggers told apart by rest value.
  *    - Prevents classic Linux bug where axis[2] (ABS_Z) triggers infinite camera spin!
  * 3. Dynamic trigger range calibration (auto-adapts between [-1, 1] and [0, 1]).
  * 4. Radial deadzones and precision response curves for analog aiming.
@@ -112,6 +114,12 @@ export class GamepadManager {
   private triggerCalibratedLtNegative: Record<number, boolean> = {};
   private triggerCalibratedRtNegative: Record<number, boolean> = {};
   private lastNormalizedState: NormalizedGamepad | null = null;
+  /**
+   * Per-pad axis roles for the 'custom' layout, learned from the first poll.
+   * Axes resting far from 0 (around -1) are triggers; the rest are sticks.
+   * Keyed by `${index}|${id}` so a different pad in the same slot is re-learned.
+   */
+  private customAxisRoles: Record<string, { sticks: number[]; triggers: number[] }> = {};
 
   public static formatGamepadName(rawId: string): string {
     const lower = rawId.toLowerCase();
@@ -186,10 +194,52 @@ export class GamepadManager {
     // Axis 5 = ABS_RZ (Right Trigger)
     // Axis 6 = ABS_HAT0X (D-Pad X)
     // Axis 7 = ABS_HAT0Y (D-Pad Y)
-    if (pad.axes.length >= 5) {
+    //
+    // That layout only exists on Linux. On other OSes a non-standard pad with 5+
+    // axes is laid out differently (e.g. DualShock 4 in Firefox on macOS is
+    // [LX, LY, RX, L2, R2, RY]), and reading it as Linux made the camera spin.
+    if (pad.axes.length >= 5 && GamepadManager.isLinuxDesktop()) {
       return 'linux-raw';
     }
     return 'custom';
+  }
+
+  /** True when the player is actually touching the pad (not just that it is plugged in). */
+  public static isActivelyUsed(pad: NormalizedGamepad): boolean {
+    if (pad.leftStick.magnitude > 0.35 || pad.rightStick.magnitude > 0.35) return true;
+    if (pad.leftTrigger > 0.3 || pad.rightTrigger > 0.3) return true;
+    const b = pad.buttons;
+    for (const key in b) {
+      if (b[key as keyof ButtonStates]) return true;
+    }
+    return false;
+  }
+
+  private static isLinuxDesktop(): boolean {
+    if (typeof navigator === 'undefined') return false;
+    const ua = navigator.userAgent || '';
+    return /Linux/i.test(ua) && !/Android/i.test(ua);
+  }
+
+  /**
+   * Learn which axes are sticks and which are triggers for a non-standard pad.
+   * Called on the first poll of a pad, when it is normally at rest: sticks rest
+   * near 0 and analog triggers rest near -1.
+   */
+  private learnCustomAxisRoles(key: string, axes: readonly number[]): { sticks: number[]; triggers: number[] } {
+    const sticks: number[] = [];
+    const triggers: number[] = [];
+    for (let i = 0; i < axes.length; i++) {
+      // Axes 0/1 are the left stick on every known layout.
+      if (i >= 2 && Math.abs(axes[i] ?? 0) > 0.5) {
+        triggers.push(i);
+      } else {
+        sticks.push(i);
+      }
+    }
+    const roles = { sticks, triggers };
+    this.customAxisRoles[key] = roles;
+    return roles;
   }
 
   /**
@@ -209,6 +259,21 @@ export class GamepadManager {
     let pad: Gamepad | null = null;
     if (this.activeIndex !== null) {
       pad = gamepads.find((p) => p.index === this.activeIndex) ?? null;
+    }
+
+    // Switch to another pad as soon as it has a button pressed, so a virtual
+    // pad (e.g. Steam Input) or an idle flight stick in slot 0 doesn't hide
+    // the controller the player is actually using.
+    if (gamepads.length > 1) {
+      for (const other of gamepads) {
+        if (other === pad) continue;
+        if (other.buttons.some((b) => b.pressed)) {
+          pad = other;
+          this.activeIndex = other.index;
+          this.prevButtons = { ...DEFAULT_BUTTONS };
+          break;
+        }
+      }
     }
 
     // If active gamepad was unplugged or not yet set, pick the first valid gamepad
@@ -274,19 +339,27 @@ export class GamepadManager {
         ? Math.max(0, (axisRt + 1) / 2)
         : Math.max(0, axisRt);
 
-      const btnLt = rawButtons[6]?.value ?? 0;
-      const btnRt = rawButtons[7]?.value ?? 0;
-
-      rawLt = Math.max(btnLt, ltNorm);
-      rawRt = Math.max(btnRt, rtNorm);
+      // On evdev, buttons 6/7 are Back/Start (not triggers), so the triggers
+      // come from the axes only.
+      rawLt = ltNorm;
+      rawRt = rtNorm;
     } else {
-      // Custom / Fallback layout
-      rawLx = rawAxes[0] ?? 0;
-      rawLy = rawAxes[1] ?? 0;
-      rawRx = rawAxes[2] ?? 0;
-      rawRy = rawAxes[3] ?? 0;
-      rawLt = rawButtons[6]?.value ?? 0;
-      rawRt = rawButtons[7]?.value ?? 0;
+      // Custom / fallback layout: sticks are the axes that rest near 0, and
+      // triggers are the ones that rest near -1 (learned on first sight).
+      const key = `${padIdx}|${pad.id}`;
+      const roles = this.customAxisRoles[key] ?? this.learnCustomAxisRoles(key, rawAxes);
+      rawLx = rawAxes[roles.sticks[0]] ?? 0;
+      rawLy = rawAxes[roles.sticks[1]] ?? 0;
+      rawRx = rawAxes[roles.sticks[2]] ?? 0;
+      rawRy = rawAxes[roles.sticks[3]] ?? 0;
+
+      const axisTrigger = (slot: number): number => {
+        const idx = roles.triggers[slot];
+        if (idx === undefined) return 0;
+        return Math.max(0, ((rawAxes[idx] ?? -1) + 1) / 2);
+      };
+      rawLt = Math.max(rawButtons[6]?.value ?? 0, axisTrigger(0));
+      rawRt = Math.max(rawButtons[7]?.value ?? 0, axisTrigger(1));
     }
 
     // 3. APPLY RADIAL DEADZONES & PRECISION RESPONSE CURVES
@@ -322,6 +395,11 @@ export class GamepadManager {
       }
     }
 
+    // Linux evdev numbers buttons differently from the W3C standard mapping:
+    // 0 A, 1 B, 2 X, 3 Y, 4 LB, 5 RB, 6 Back, 7 Start, 8 Guide, 9 L3, 10 R3.
+    // Using standard indices there made Start fire the rifle, Back aim, and
+    // left no way to pause.
+    const isLinuxRaw = layout === 'linux-raw';
     const curButtons: ButtonStates = {
       a: btnPressed(0),
       b: btnPressed(1),
@@ -329,17 +407,17 @@ export class GamepadManager {
       y: btnPressed(3),
       lb: btnPressed(4),
       rb: btnPressed(5),
-      lt: leftTrigger >= 0.22 || btnPressed(6, 0.22),
-      rt: rightTrigger >= 0.22 || btnPressed(7, 0.22),
-      back: btnPressed(8),
-      start: btnPressed(9),
-      ls: btnPressed(10),
-      rs: btnPressed(11),
+      lt: leftTrigger >= 0.22 || (!isLinuxRaw && btnPressed(6, 0.22)),
+      rt: rightTrigger >= 0.22 || (!isLinuxRaw && btnPressed(7, 0.22)),
+      back: btnPressed(isLinuxRaw ? 6 : 8),
+      start: btnPressed(isLinuxRaw ? 7 : 9),
+      ls: btnPressed(isLinuxRaw ? 9 : 10),
+      rs: btnPressed(isLinuxRaw ? 10 : 11),
       dpadUp,
       dpadDown,
       dpadLeft,
       dpadRight,
-      guide: btnPressed(16),
+      guide: btnPressed(isLinuxRaw ? 8 : 16),
     };
 
     // 5. EDGE-TRIGGERED JUST-PRESSED CALCULATION
