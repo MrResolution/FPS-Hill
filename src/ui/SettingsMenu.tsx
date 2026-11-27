@@ -5,6 +5,7 @@ import { DEFAULT_SETTINGS, type GameSettings } from './settings';
 import { useMenuNav } from './useMenuNav';
 import { playUiSound } from './uiAudio';
 import type { FpsGameEngine } from '../game/FpsEngine';
+import type { GamepadLayout } from '../game/GamepadManager';
 import type { QualityPreset } from '../game/MapGenerator';
 
 export type SettingsTab = 'gameplay' | 'graphics' | 'audio' | 'controls';
@@ -31,6 +32,7 @@ export function SettingsMenu({
   onChange,
   activeQuality,
   gamepadName,
+  gamepadLayout = null,
   onClose,
 }: {
   engine: React.RefObject<FpsGameEngine | null>;
@@ -41,6 +43,7 @@ export function SettingsMenu({
   onChange: (s: GameSettings) => void;
   activeQuality: QualityPreset;
   gamepadName: string | null;
+  gamepadLayout?: GamepadLayout | null;
   onClose: () => void;
 }): React.ReactElement {
   const root = useRef<HTMLDivElement | null>(null);
@@ -160,7 +163,7 @@ export function SettingsMenu({
             </>
           )}
 
-          {tab === 'controls' && <ControlsReference gamepadName={gamepadName} />}
+          {tab === 'controls' && <ControlsReference gamepadName={gamepadName} gamepadLayout={gamepadLayout} />}
         </div>
 
         <div className="mt-5 pt-4 border-t border-white/10">
@@ -197,17 +200,29 @@ const CONTROLLER: [string, string[]][] = [
   ['Look', ['RS']],
   ['Sprint', ['L3', 'LB']],
   ['Jump', ['A']],
-  ['Fire', ['RT']],
+  ['Fire', ['RT', 'RB']],
   ['Aim down sights', ['LT']],
   ['Toggle scope / zoom', ['R3']],
-  ['Zoom while aiming', ['Y', 'D-pad ↑↓']],
+  ['Zoom while aiming', ['Y', 'LB', 'D-pad ↑↓']],
   ['Reload', ['X']],
-  ['Inspect weapon', ['B']],
+  ['Inspect weapon', ['B', 'Y']],
   ['Tactical map', ['View']],
   ['Pause', ['Menu']],
 ];
 
-function ControlsReference({ gamepadName }: { gamepadName: string | null }): React.ReactElement {
+const LAYOUT_LABELS: Record<GamepadLayout, string> = {
+  standard: 'Standard',
+  'linux-raw': 'Linux evdev',
+  custom: 'Custom',
+};
+
+function ControlsReference({
+  gamepadName,
+  gamepadLayout,
+}: {
+  gamepadName: string | null;
+  gamepadLayout: GamepadLayout | null;
+}): React.ReactElement {
   const Table = ({ rows }: { rows: [string, string[]][] }) => (
     <div className="divide-y divide-white/[0.06]">
       {rows.map(([action, keys]) => (
@@ -231,8 +246,12 @@ function ControlsReference({ gamepadName }: { gamepadName: string | null }): Rea
       <div>
         <SectionLabel>Controller</SectionLabel>
         <div className={`flex items-center gap-2 text-xs mb-3 ${gamepadName ? 'text-emerald-300' : 'text-[var(--ui-dim)]'}`}>
-          <Gamepad2 className="w-4 h-4" />
-          {gamepadName ? `${gamepadName} connected` : 'No controller detected. Press any button on it to connect.'}
+          <Gamepad2 className="w-4 h-4 shrink-0" />
+          <span>
+            {gamepadName
+              ? `${gamepadName} connected${gamepadLayout ? ` · ${LAYOUT_LABELS[gamepadLayout]} layout` : ''}`
+              : 'No controller detected. Press any button on it to connect.'}
+          </span>
         </div>
         <Table rows={CONTROLLER} />
       </div>

@@ -53,6 +53,7 @@ const INITIAL_HUD: HudSnapshot = {
   isMuted: false,
   gamepadConnected: false,
   gamepadName: null,
+  gamepadLayout: null,
   floatingDamages: [],
   radarBlips: [],
 };
@@ -129,7 +130,7 @@ export default function App(): React.ReactElement {
 
   // ---- Tactical map: M key, or View/Back on a controller ----
   useEffect(() => {
-    if (hud.state !== 'PLAYING') return;
+    if (hud.state !== 'PLAYING' || settingsOpen) return;
     const toggleMap = () => {
       setMapOpen((m) => {
         playUiSound(m ? 'back' : 'tab');
@@ -141,7 +142,8 @@ export default function App(): React.ReactElement {
     };
     window.addEventListener('keydown', onKey);
     let raf = 0;
-    let prevBack = false;
+    const initTelemetry = engineRef.current?.getGamepadTelemetry();
+    let prevBack = Boolean(initTelemetry?.connected && initTelemetry.buttons.back);
     const poll = () => {
       const t = engineRef.current?.getGamepadTelemetry();
       const back = Boolean(t?.connected && t.buttons.back);
@@ -246,6 +248,7 @@ export default function App(): React.ReactElement {
           onChange={updateSettings}
           activeQuality={hud.quality}
           gamepadName={hud.gamepadConnected ? hud.gamepadName : null}
+          gamepadLayout={hud.gamepadConnected ? hud.gamepadLayout : null}
           onClose={closeSettings}
         />
       )}

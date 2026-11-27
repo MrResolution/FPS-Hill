@@ -25,7 +25,17 @@ export function useMenuNav(engine: React.RefObject<FpsGameEngine | null>, opts: 
   useEffect(() => {
     if (!opts.enabled) return;
     let raf = 0;
-    const prev: Record<string, boolean> = {};
+    const initial = engine.current?.getGamepadTelemetry();
+    const prev: Record<string, boolean> = initial?.connected
+      ? {
+          a: initial.buttons.a,
+          b: initial.buttons.b,
+          back: initial.buttons.back,
+          start: initial.buttons.start,
+          lb: initial.buttons.lb,
+          rb: initial.buttons.rb,
+        }
+      : {};
     let repeatAt = 0;
     let lastDir = 0;
 

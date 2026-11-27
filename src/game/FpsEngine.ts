@@ -90,6 +90,7 @@ export interface HudSnapshot {
   isMuted: boolean;
   gamepadConnected: boolean;
   gamepadName: string | null;
+  gamepadLayout: GamepadLayout | null;
   floatingDamages: FloatingDamage[];
   radarBlips: RadarBlip[];
 }
@@ -157,6 +158,36 @@ export class AudioManager {
   public isMuted = false;
   private masterLevel = 0.65;
   private ambienceLevel = 1;
+  private resumeUnlockBound = false;
+
+  private unlockOnGesture = (): void => {
+    if (!this.ctx || this.ctx.state !== 'suspended') {
+      this.removeUnlockListeners();
+      return;
+    }
+    this.ctx
+      .resume()
+      .then(() => {
+        if (this.ctx && this.ctx.state !== 'suspended') {
+          this.removeUnlockListeners();
+        }
+      })
+      .catch(() => {});
+  };
+
+  private addUnlockListeners(): void {
+    if (this.resumeUnlockBound || typeof window === 'undefined') return;
+    this.resumeUnlockBound = true;
+    window.addEventListener('pointerdown', this.unlockOnGesture, true);
+    window.addEventListener('keydown', this.unlockOnGesture, true);
+  }
+
+  private removeUnlockListeners(): void {
+    if (!this.resumeUnlockBound || typeof window === 'undefined') return;
+    this.resumeUnlockBound = false;
+    window.removeEventListener('pointerdown', this.unlockOnGesture, true);
+    window.removeEventListener('keydown', this.unlockOnGesture, true);
+  }
 
   /** Settings: master volume (0..1) and ambience volume (0..1). */
   public setVolumes(master: number, ambience: number): void {
@@ -169,6 +200,7 @@ export class AudioManager {
 
   /** Stop the ambience loops and close the audio context (engine teardown / hot reload). */
   public dispose(): void {
+    this.removeUnlockListeners();
     try {
       this.forestSource?.stop();
       this.waterSampleSource?.stop();
@@ -240,6 +272,7 @@ export class AudioManager {
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return;
       this.ctx = new AudioCtx();
 
       this.masterGain = this.ctx.createGain();
@@ -319,7 +352,15 @@ export class AudioManager {
       });
     }
     if (this.ctx.state === 'suspended') {
-      this.ctx.resume().catch(() => {});
+      this.ctx
+        .resume()
+        .then(() => {
+          if (this.ctx && this.ctx.state !== 'suspended') {
+            this.removeUnlockListeners();
+          }
+        })
+        .catch(() => {});
+      this.addUnlockListeners();
     }
   }
 
@@ -4144,11 +4185,17 @@ export class FpsGameEngine {
     const pad = this.gamepadManager.poll();
 
     const wasConnected = this.gamepadConnected;
+    const wasName = this.gamepadName;
+    const wasLayout = this.gamepadLayout;
     this.gamepadConnected = Boolean(pad);
     this.gamepadName = pad ? pad.name : null;
     this.gamepadLayout = pad ? pad.layout : null;
 
-    if (wasConnected !== this.gamepadConnected) {
+    if (
+      wasConnected !== this.gamepadConnected ||
+      wasName !== this.gamepadName ||
+      wasLayout !== this.gamepadLayout
+    ) {
       // Controller unplugged or out of battery mid-match: pause rather than
       // leave the player standing still while bots attack.
       if (!pad && this.lastInputDevice === 'gamepad') {
@@ -4158,10 +4205,16 @@ export class FpsGameEngine {
     }
 
     if (pad && GamepadManager.isActivelyUsed(pad)) {
-      this.lastInputDevice = 'gamepad';
+      if (this.lastInputDevice !== 'gamepad') {
+        this.lastInputDevice = 'gamepad';
+        if (document.pointerLockElement) {
+          document.exitPointerLock();
+        }
+      }
     }
 
     if (!pad) {
+      this.gamepadSprintToggled = false;
       this.gamepadMove.x = 0;
       this.gamepadMove.z = 0;
       this.gamepadMove.sprint = false;
@@ -4202,8 +4255,9 @@ export class FpsGameEngine {
           this.syncScopeState();
         }
       }
-      this.gamepadMove.sprint =
-        this.gamepadSprintToggled || (!this.weapon.isAds && pad.buttons.lb);
+      if (pad.leftStick.magnitude < 0.15) {
+        this.gamepadSprintToggled = false;
+      }
       this.gamepadMove.jump = pad.justPressed.a; // Edge-triggered Jump to prevent bunny-hopping
 
       // 5. Left Trigger (LT / L2) & R3 Scope / ADS + Magnification
@@ -4212,6 +4266,7 @@ export class FpsGameEngine {
         this.isGamepadAdsDown = ltHeld;
         if (ltHeld) {
           this.isScopeToggled = false;
+          this.gamepadSprintToggled = false;
         }
         this.syncScopeState();
         this.emitHud();
@@ -4222,10 +4277,16 @@ export class FpsGameEngine {
           this.weapon.cycleScopeZoom();
         } else {
           this.isScopeToggled = !this.isScopeToggled;
+          if (this.isScopeToggled) {
+            this.gamepadSprintToggled = false;
+          }
           this.syncScopeState();
         }
         this.emitHud();
       }
+
+      this.gamepadMove.sprint =
+        !this.weapon.isAds && (this.gamepadSprintToggled || pad.buttons.lb);
 
       if (this.weapon.isAds) {
         if (pad.justPressed.lb || pad.justPressed.y) {
@@ -4245,9 +4306,6 @@ export class FpsGameEngine {
       } else {
         if (pad.justPressed.y || pad.justPressed.b) {
           this.weapon.startInspect();
-        }
-        if (pad.justPressed.dpadDown) {
-          this.toggleDebug();
         }
       }
 
@@ -4350,6 +4408,8 @@ export class FpsGameEngine {
     window.addEventListener('wheel', this.onWheel, { passive: false });
     window.addEventListener('gamepadconnected', this.onGamepadConnected);
     window.addEventListener('gamepaddisconnected', this.onGamepadDisconnected);
+    window.addEventListener('webkitgamepadconnected', this.onGamepadConnected);
+    window.addEventListener('webkitgamepaddisconnected', this.onGamepadDisconnected);
     document.addEventListener('pointerlockchange', this.onPointerLockChange);
     document.addEventListener('mousemove', this.onMouseMove);
     this.renderer.domElement.addEventListener('mousedown', this.onMouseDown);
@@ -4882,6 +4942,7 @@ export class FpsGameEngine {
       isMuted: this.audio.isMuted,
       gamepadConnected: this.gamepadConnected,
       gamepadName: this.gamepadName,
+      gamepadLayout: this.gamepadLayout,
       floatingDamages: projectedDamages,
       radarBlips,
     });
@@ -4903,6 +4964,8 @@ export class FpsGameEngine {
     window.removeEventListener('wheel', this.onWheel);
     window.removeEventListener('gamepadconnected', this.onGamepadConnected);
     window.removeEventListener('gamepaddisconnected', this.onGamepadDisconnected);
+    window.removeEventListener('webkitgamepadconnected', this.onGamepadConnected);
+    window.removeEventListener('webkitgamepaddisconnected', this.onGamepadDisconnected);
     document.removeEventListener('pointerlockchange', this.onPointerLockChange);
     document.removeEventListener('mousemove', this.onMouseMove);
     this.renderer.domElement.removeEventListener('mousedown', this.onMouseDown);
