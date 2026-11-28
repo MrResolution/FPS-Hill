@@ -6,6 +6,7 @@ import { PauseMenu } from './ui/PauseMenu';
 import { DeathScreen } from './ui/DeathScreen';
 import { SettingsMenu, type SettingsTab } from './ui/SettingsMenu';
 import { Hud } from './ui/Hud';
+import { TouchHud } from './ui/TouchHud';
 import { MapOverlay } from './ui/MapOverlay';
 import { loadRecord, loadSettings, saveRecord, saveSettings, type GameSettings, type PersonalRecord } from './ui/settings';
 import { enterFullscreen, isTouchDevice } from './ui/fullscreen';
@@ -55,6 +56,7 @@ const INITIAL_HUD: HudSnapshot = {
   gamepadConnected: false,
   gamepadName: null,
   gamepadLayout: null,
+  touchActive: false,
   floatingDamages: [],
   radarBlips: [],
 };
@@ -201,7 +203,23 @@ export default function App(): React.ReactElement {
           showFps={settings.showFps}
         />
       )}
-      {!loading && mapOpen && hud.state === 'PLAYING' && <MapOverlay hud={hud} />}
+      {!loading && hud.state === 'PLAYING' && hud.touchActive && !mapOpen && !settingsOpen && (
+        <TouchHud
+          engine={e}
+          hud={hud}
+          onPause={() => e.current?.pauseGame()}
+          onToggleMap={() => setMapOpen((m) => !m)}
+        />
+      )}
+      {!loading && mapOpen && hud.state === 'PLAYING' && (
+        <MapOverlay
+          hud={hud}
+          onClose={() => {
+            playUiSound('back');
+            setMapOpen(false);
+          }}
+        />
+      )}
 
       {showTitle && (
         <TitleScreen

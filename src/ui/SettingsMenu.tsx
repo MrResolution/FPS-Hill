@@ -1,6 +1,6 @@
 import React, { useRef } from 'react';
 import { Gamepad2 } from 'lucide-react';
-import { HintBar, KeyCap, SectionLabel, Segmented, SettingRow, Slider, Toggle, SecondaryButton } from './primitives';
+import { HintBar, KeyCap, PrimaryButton, SectionLabel, Segmented, SettingRow, Slider, Toggle, SecondaryButton } from './primitives';
 import { DEFAULT_SETTINGS, type GameSettings } from './settings';
 import { useMenuNav } from './useMenuNav';
 import { playUiSound } from './uiAudio';
@@ -62,16 +62,19 @@ export function SettingsMenu({
       <div className="absolute inset-0 bg-black/75 backdrop-blur-md" />
 
       <div className="relative h-full flex flex-col px-[6vw] pt-[8vh] pb-[5vh]">
-        <div className="flex items-end justify-between gap-6 mb-6">
+        <div className="flex flex-wrap items-end justify-between gap-4 mb-6">
           <div>
             <div className="font-display text-xs tracking-[0.35em] text-[var(--ui-accent)] uppercase mb-1">Options</div>
-            <div className="font-display text-4xl font-bold tracking-[0.16em] text-white uppercase">Settings</div>
+            <div className="font-display text-3xl sm:text-4xl font-bold tracking-[0.16em] text-white uppercase">Settings</div>
           </div>
-          <SecondaryButton onClick={() => onChange({ ...DEFAULT_SETTINGS })} sound="back">Reset to defaults</SecondaryButton>
+          <div className="flex items-center gap-3">
+            <SecondaryButton onClick={() => onChange({ ...DEFAULT_SETTINGS })} sound="back">Reset</SecondaryButton>
+            <PrimaryButton onClick={onClose} sound="back">Back</PrimaryButton>
+          </div>
         </div>
 
         {/* Tabs */}
-        <div className="flex items-center gap-1 border-b border-white/10 mb-6">
+        <div className="flex items-center gap-1 border-b border-white/10 mb-6 overflow-x-auto">
           <span className="hidden md:inline-flex mr-2">
             <KeyCap>LB</KeyCap>
           </span>
@@ -97,7 +100,7 @@ export function SettingsMenu({
           </span>
         </div>
 
-        <div key={tab} className="flex-1 overflow-y-auto pr-2 max-w-3xl ui-rise-in">
+        <div key={tab} className="flex-1 overflow-y-auto ui-scroll-y pr-2 max-w-3xl ui-rise-in">
           {tab === 'gameplay' && (
             <>
               <SectionLabel>Aim</SectionLabel>
@@ -237,6 +240,16 @@ const CONTROLLER: [string, string[]][] = [
   ['Pause', ['Menu']],
 ];
 
+const TOUCH: [string, string[]][] = [
+  ['Activate touch HUD', ['Touch screen']],
+  ['Move & auto-sprint', ['Left Pad']],
+  ['Camera look', ['Right Drag']],
+  ['Fire (drag to aim)', ['Fire']],
+  ['Aim & cycle zoom', ['Aim', 'Zoom']],
+  ['Jump & reload', ['Jump', 'Reload']],
+  ['Map & pause', ['Top Right']],
+];
+
 const LAYOUT_LABELS: Record<GamepadLayout, string> = {
   standard: 'Standard',
   'linux-raw': 'Linux evdev',
@@ -281,6 +294,10 @@ function ControlsReference({
           </span>
         </div>
         <Table rows={CONTROLLER} />
+      </div>
+      <div className="md:col-span-2">
+        <SectionLabel>Touch (Mobile / Tablet)</SectionLabel>
+        <Table rows={TOUCH} />
       </div>
     </div>
   );

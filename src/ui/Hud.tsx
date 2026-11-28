@@ -59,7 +59,7 @@ export function Hud({
       <Compass hud={hud} />
       <MissionStatus hud={hud} />
       <KillFeed hud={hud} />
-      <div className="absolute top-4 right-5 flex items-center gap-3">
+      <div className={`absolute top-3.5 flex items-center gap-3 ${hud.touchActive ? 'right-[9.2rem]' : 'top-4 right-5'}`}>
         {showFps && (
           <div className="font-mono-tabular text-xs text-white/70 ui-text-shadow">{hud.fps} FPS</div>
         )}
@@ -87,13 +87,13 @@ export function Hud({
         </div>
       )}
 
-      {/* Bottom-left: minimap + health */}
-      <div className="absolute left-6 bottom-6 flex items-end gap-4">
-        {showMinimap && <Minimap hud={hud} />}
+      {/* Bottom-left: minimap + health (minimap hidden during touch mode so it doesn't collide with the left joystick) */}
+      <div className={`absolute left-6 flex items-end gap-4 ${hud.touchActive ? 'bottom-4' : 'bottom-6'}`}>
+        {showMinimap && !hud.touchActive && <Minimap hud={hud} />}
         <HealthBlock hud={hud} hpPct={hpPct} low={low} />
       </div>
 
-      {/* Bottom-right: weapon + ammo */}
+      {/* Weapon + ammo (top-right under Map/Pause on touch, bottom-right on desktop/controller) */}
       <AmmoBlock hud={hud} />
     </div>
   );
@@ -143,11 +143,11 @@ function Compass({ hud }: { hud: HudSnapshot }): React.ReactElement {
   });
 
   return (
-    <div className="absolute top-4 left-1/2 -translate-x-1/2 flex flex-col items-center">
+    <div className="hidden sm:flex absolute top-4 left-1/2 -translate-x-1/2 flex-col items-center">
       <div
         className="relative h-9 overflow-hidden"
         style={{
-          width,
+          width: `min(${width}px, 42vw)`,
           maskImage: 'linear-gradient(to right, transparent, black 18%, black 82%, transparent)',
           WebkitMaskImage: 'linear-gradient(to right, transparent, black 18%, black 82%, transparent)',
         }}
@@ -187,7 +187,7 @@ function MissionStatus({ hud }: { hud: HudSnapshot }): React.ReactElement {
 
 function KillFeed({ hud }: { hud: HudSnapshot }): React.ReactElement {
   return (
-    <div className="absolute top-20 right-6 flex flex-col items-end gap-1.5">
+    <div className={`absolute right-5 flex flex-col items-end gap-1.5 ${hud.touchActive ? 'top-44' : 'top-20 right-6'}`}>
       {hud.killFeed.map((k) => {
         const fade = Math.max(0, Math.min(1, (4.5 - k.age) / 0.6));
         return (
@@ -317,39 +317,45 @@ function AmmoBlock({ hud }: { hud: HudSnapshot }): React.ReactElement {
   const lowMag = hud.magAmmo <= Math.ceil(hud.maxMagAmmo * 0.25);
   const empty = hud.magAmmo === 0 && hud.reserveAmmo === 0;
   return (
-    <div className="absolute right-7 bottom-6 text-right ui-text-shadow">
-      {/* Reload prompt */}
-      {!hud.isReloading && lowMag && !empty && (
+    <div className={`absolute text-right ui-text-shadow ${hud.touchActive ? 'right-4 top-16' : 'right-7 bottom-6'}`}>
+      {/* Reload prompt (hidden on touch because the Touch Reload button pulses) */}
+      {!hud.touchActive && !hud.isReloading && lowMag && !empty && (
         <div className="mb-2 flex items-center justify-end gap-2 font-display text-xs tracking-[0.25em] uppercase text-[var(--ui-accent)]">
           <KeyCap>R</KeyCap> Reload
         </div>
       )}
-      {empty && <div className="mb-2 font-display text-xs tracking-[0.3em] uppercase text-red-400">No ammo</div>}
+      {empty && <div className="mb-1.5 font-display text-xs tracking-[0.3em] uppercase text-red-400">No ammo</div>}
 
       <div className="flex items-end justify-end gap-3 leading-none">
-        <span className={`font-mono-tabular text-5xl font-bold ${hud.magAmmo === 0 ? 'text-red-400' : lowMag ? 'text-[var(--ui-accent)]' : 'text-white'}`}>
+        <span className={`font-mono-tabular font-bold ${hud.touchActive ? 'text-4xl' : 'text-5xl'} ${hud.magAmmo === 0 ? 'text-red-400' : lowMag ? 'text-[var(--ui-accent)]' : 'text-white'}`}>
           {hud.magAmmo}
         </span>
         <span className="font-mono-tabular text-xl font-semibold text-white/55 pb-1">{hud.reserveAmmo}</span>
       </div>
 
       {/* Round counter */}
-      <div className="mt-2 flex justify-end gap-[2px]">
-        {Array.from({ length: hud.maxMagAmmo }, (_, i) => (
-          <div key={i} className={`w-[3px] h-[9px] ${i < hud.magAmmo ? 'bg-white/90' : 'bg-white/15'}`} />
-        ))}
-      </div>
+      {!hud.touchActive && (
+        <div className="mt-2 flex justify-end gap-[2px]">
+          {Array.from({ length: hud.maxMagAmmo }, (_, i) => (
+            <div key={i} className={`w-[3px] h-[9px] ${i < hud.magAmmo ? 'bg-white/90' : 'bg-white/15'}`} />
+          ))}
+        </div>
+      )}
 
-      <div className="mt-2 flex items-center justify-end gap-3 font-display text-[11px] tracking-[0.22em] uppercase text-white/70">
-        <span>ACR · Suppressed</span>
-        <span className="text-white/30">|</span>
-        <span>Auto</span>
-        <span className="text-white/30">|</span>
+      <div className="mt-1.5 flex items-center justify-end gap-2.5 font-display text-[11px] tracking-[0.2em] uppercase text-white/70">
+        {!hud.touchActive && (
+          <>
+            <span>ACR · Suppressed</span>
+            <span className="text-white/30">|</span>
+            <span>Auto</span>
+            <span className="text-white/30">|</span>
+          </>
+        )}
         <span className="text-[var(--ui-accent)]">{hud.scopeZoom.toFixed(1)}×</span>
       </div>
 
       {hud.isReloading && (
-        <div className="mt-2 ml-auto w-48">
+        <div className={`mt-2 ml-auto ${hud.touchActive ? 'w-32' : 'w-48'}`}>
           <div className="h-[3px] bg-white/15 overflow-hidden">
             <div className="h-full bg-[var(--ui-accent)]" style={{ width: `${hud.reloadProgress * 100}%` }} />
           </div>

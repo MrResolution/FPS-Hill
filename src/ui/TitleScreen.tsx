@@ -53,11 +53,11 @@ export function TitleScreen({
       <nav className="absolute left-[6vw] top-[42vh] w-[min(420px,80vw)] flex flex-col gap-1 ui-rise-in" style={{ animationDelay: '80ms' }}>
         <MenuItem label="Deploy" sub="Start a new mission" onClick={onPlay} sound="confirm" autoFocus />
         <MenuItem label="Settings" sub="Controls, graphics and audio" onClick={onSettings} />
-        <MenuItem label="Controls" sub="Keyboard, mouse and controller" onClick={onControls} />
+        <MenuItem label="Controls" sub="Keyboard, mouse, controller and touch" onClick={onControls} />
       </nav>
 
       {(record.bestWave > 0 || record.bestScore > 0) && (
-        <div className="absolute right-[5vw] top-[16vh] ui-panel ui-cut px-6 py-4 min-w-[220px] ui-slide-in-right">
+        <div className="hidden md:block absolute right-[5vw] top-[16vh] ui-panel ui-cut px-6 py-4 min-w-[220px] ui-slide-in-right">
           <div className="font-display text-[11px] tracking-[0.3em] text-[var(--ui-accent)] uppercase mb-3">Service record</div>
           <div className="grid grid-cols-2 gap-x-6 gap-y-2">
             <div>

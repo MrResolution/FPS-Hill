@@ -1,5 +1,6 @@
 /** Full-screen tactical map (M / View). North-up, with grid, landmarks and contacts. */
 import React, { useEffect, useRef } from 'react';
+import { X } from 'lucide-react';
 import type { HudSnapshot } from '../game/FpsEngine';
 import { CONFIG, MAP_LANDMARKS } from '../game/MapGenerator';
 import { HintBar } from './primitives';
@@ -7,7 +8,7 @@ import { headingDeg } from './Hud';
 
 const GRID = 6; // A–F × 1–6
 
-export function MapOverlay({ hud }: { hud: HudSnapshot }): React.ReactElement {
+export function MapOverlay({ hud, onClose }: { hud: HudSnapshot; onClose?: () => void }): React.ReactElement {
   const ref = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
@@ -123,8 +124,24 @@ export function MapOverlay({ hud }: { hud: HudSnapshot }): React.ReactElement {
   const grid = `${String.fromCharCode(65 + col)}${row + 1}`;
 
   return (
-    <div className="fixed inset-0 z-30 pointer-events-none ui-fade-in">
+    <div
+      className={`fixed inset-0 z-30 ui-fade-in ${onClose ? 'pointer-events-auto' : 'pointer-events-none'}`}
+      onClick={onClose}
+    >
       <div className="absolute inset-0 bg-black/70 backdrop-blur-[2px]" />
+      {onClose && (
+        <button
+          type="button"
+          aria-label="Close tactical map"
+          onClick={(e) => {
+            e.stopPropagation();
+            onClose();
+          }}
+          className="absolute top-4 right-4 z-10 w-10 h-10 ui-cut-sm bg-black/70 border border-white/25 text-white/90 hover:bg-white/15 active:bg-white/25 flex items-center justify-center cursor-pointer"
+        >
+          <X className="w-5 h-5" />
+        </button>
+      )}
       <div className="relative h-full flex items-center justify-center gap-8 px-6">
         <div className="relative">
           {/* Column letters / row numbers */}

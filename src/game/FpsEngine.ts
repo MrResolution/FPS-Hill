@@ -91,6 +91,7 @@ export interface HudSnapshot {
   gamepadConnected: boolean;
   gamepadName: string | null;
   gamepadLayout: GamepadLayout | null;
+  touchActive: boolean;
   floatingDamages: FloatingDamage[];
   radarBlips: RadarBlip[];
 }
@@ -1410,6 +1411,11 @@ export class Player {
     this.pitch -= movementY * sensitivity * (this.invertY ? -1 : 1);
     const maxPitch = Math.PI / 2 - 0.08;
     this.pitch = THREE.MathUtils.clamp(this.pitch, -maxPitch, maxPitch);
+  }
+
+  public onTouchLook(deltaX: number, deltaY: number, adsBlend = 0, worldFov = 75): void {
+    // Touch drags cover smaller pixel spans than unconstrained mouse, so scale slightly higher
+    this.onMouseMove(deltaX * 1.65, deltaY * 1.45, adsBlend, worldFov);
   }
 
   public addRecoil(amount: number): void {
@@ -2942,7 +2948,7 @@ export class FpsGameEngine {
     this.state = 'PLAYING';
     this.clock.getDelta();
     this.audio.playPlayerSpawn(true);
-    if (this.lastInputDevice !== 'gamepad') this.requestPointerLock();
+    if (this.lastInputDevice === 'mouse') this.requestPointerLock();
     this.emitHud();
   }
 
@@ -4044,11 +4050,10 @@ export class FpsGameEngine {
     }
     this.state = 'PLAYING';
     this.clock.getDelta();
-    // Only request pointer lock for mouse/keyboard players — gamepad
-    // players look with the right stick and don't need it. This goes by the
-    // last device used, not "a pad is plugged in": an idle controller on the
-    // desk must not stop a mouse player from getting pointer lock.
-    if (this.lastInputDevice !== 'gamepad') {
+    // Only request pointer lock for mouse/keyboard players — gamepad and touch
+    // players don't use pointer lock. This goes by the last device used, not
+    // "a pad is plugged in": an idle controller must not block mouse lock.
+    if (this.lastInputDevice === 'mouse') {
       this.requestPointerLock();
     }
     this.emitHud();
@@ -4058,7 +4063,7 @@ export class FpsGameEngine {
     this.audio.init();
     this.state = 'PLAYING';
     this.clock.getDelta();
-    if (this.lastInputDevice !== 'gamepad') {
+    if (this.lastInputDevice === 'mouse') {
       this.requestPointerLock();
     }
     this.emitHud();
@@ -4070,7 +4075,7 @@ export class FpsGameEngine {
     this.audio.playPlayerSpawn(false);
     this.state = 'PLAYING';
     this.clock.getDelta();
-    if (this.lastInputDevice !== 'gamepad') {
+    if (this.lastInputDevice === 'mouse') {
       this.requestPointerLock();
     }
     this.emitHud();
@@ -4116,8 +4121,68 @@ export class FpsGameEngine {
   private gamepadManager = new GamepadManager();
   private isModalActive = false;
   private gamepadMove = { x: 0, z: 0, sprint: false, jump: false };
-  /** Which device the player last used; decides pointer lock and auto-pause. */
-  private lastInputDevice: 'mouse' | 'gamepad' = 'mouse';
+  private touchMove = { x: 0, z: 0, sprint: false };
+  private isTouchFireDown = false;
+  private isTouchAdsDown = false;
+  private touchJumpQueued = false;
+  private lastTouchTimestamp = 0;
+  private readonly combinedAnalogMove = { x: 0, z: 0, sprint: false, jump: false };
+  /** Which device the player last used; decides pointer lock, auto-pause, and Touch HUD visibility. */
+  private lastInputDevice: 'mouse' | 'gamepad' | 'touch' = 'mouse';
+
+  public setTouchMove(x: number, z: number, sprint: boolean): void {
+    this.touchMove.x = THREE.MathUtils.clamp(x, -1, 1);
+    this.touchMove.z = THREE.MathUtils.clamp(z, -1, 1);
+    this.touchMove.sprint = sprint;
+  }
+
+  public addTouchLook(dx: number, dy: number): void {
+    if (this.state !== 'PLAYING' || this.isModalActive) return;
+    this.player.onTouchLook(dx, dy, this.weapon.adsBlend, this.camera.fov);
+    this.weapon.onMouseMove(dx * 0.45, dy * 0.45);
+  }
+
+  public setTouchFire(firing: boolean): void {
+    if (this.state !== 'PLAYING' || this.isModalActive) {
+      this.isTouchFireDown = false;
+      return;
+    }
+    const wasDown = this.isTouchFireDown;
+    this.isTouchFireDown = firing;
+    if (firing && !wasDown) {
+      this.handleShooting();
+    }
+  }
+
+  public toggleTouchAds(): void {
+    if (this.state !== 'PLAYING' || this.isModalActive) return;
+    this.isScopeToggled = !this.isScopeToggled;
+    this.syncScopeState();
+    this.emitHud();
+  }
+
+  public setTouchAds(ads: boolean): void {
+    this.isTouchAdsDown = ads;
+    if (ads) this.isScopeToggled = false;
+    this.syncScopeState();
+    this.emitHud();
+  }
+
+  public triggerTouchJump(): void {
+    if (this.state !== 'PLAYING' || this.isModalActive) return;
+    this.touchJumpQueued = true;
+  }
+
+  public triggerTouchReload(): void {
+    if (this.state !== 'PLAYING' || this.isModalActive) return;
+    this.weapon.startReload(this.audio);
+  }
+
+  public cycleTouchZoom(): void {
+    if (this.state !== 'PLAYING' || this.isModalActive) return;
+    this.weapon.cycleScopeZoom();
+    this.emitHud();
+  }
 
   public setModalActive(active: boolean): void {
     this.isModalActive = active;
@@ -4153,7 +4218,7 @@ export class FpsGameEngine {
 
   private syncScopeState(): void {
     const wasAds = this.weapon.isAds;
-    const nextAds = this.isRmbDown || this.isGamepadAdsDown || this.isScopeToggled;
+    const nextAds = this.isRmbDown || this.isGamepadAdsDown || this.isTouchAdsDown || this.isScopeToggled;
     this.weapon.setAds(nextAds);
     if (!wasAds && nextAds && this.aimAssist) {
       this.adsSnapTimer = 0.14;
@@ -4217,12 +4282,18 @@ export class FpsGameEngine {
     this.isRmbDown = false;
     this.isGamepadAdsDown = false;
     this.isGamepadFireDown = false;
+    this.isTouchAdsDown = false;
+    this.isTouchFireDown = false;
+    this.touchJumpQueued = false;
     this.isScopeToggled = false;
     this.gamepadSprintToggled = false;
     this.gamepadMove.x = 0;
     this.gamepadMove.z = 0;
     this.gamepadMove.sprint = false;
     this.gamepadMove.jump = false;
+    this.touchMove.x = 0;
+    this.touchMove.z = 0;
+    this.touchMove.sprint = false;
     this.weapon.setAds(false);
   }
 
@@ -4275,6 +4346,7 @@ export class FpsGameEngine {
         if (document.pointerLockElement) {
           document.exitPointerLock();
         }
+        this.emitHud();
       }
     }
 
@@ -4448,6 +4520,7 @@ export class FpsGameEngine {
     window.addEventListener('focus', this.onWindowFocus);
     document.addEventListener('visibilitychange', this.onVisibilityChange);
     window.addEventListener('mousedown', this.onAnyMouseDown, true);
+    window.addEventListener('touchstart', this.onGlobalTouchStart, { passive: true, capture: true });
     window.addEventListener('resize', this.onResize);
     window.addEventListener('contextmenu', this.onContextMenu);
     window.addEventListener('wheel', this.onWheel, { passive: false });
@@ -4477,7 +4550,9 @@ export class FpsGameEngine {
   };
 
   private onKeyDown = (e: KeyboardEvent): void => {
+    const wasTouch = this.lastInputDevice === 'touch';
     this.lastInputDevice = 'mouse';
+    if (wasTouch) this.emitHud();
     // While Settings/Atlas is open, keys belong to the menu, not the player.
     if (this.isModalActive) return;
     this.keys[e.code] = true;
@@ -4537,24 +4612,47 @@ export class FpsGameEngine {
     if (document.hidden) this.pauseGame();
   };
 
-  private onAnyMouseDown = (): void => {
+  private onGlobalTouchStart = (): void => {
+    this.lastTouchTimestamp = performance.now();
+    if (this.lastInputDevice !== 'touch') {
+      this.lastInputDevice = 'touch';
+      if (document.pointerLockElement) {
+        document.exitPointerLock();
+      }
+      this.emitHud();
+    }
+  };
+
+  private isSyntheticMouseEvent(e: MouseEvent): boolean {
+    if (performance.now() - this.lastTouchTimestamp < 750) return true;
+    const caps = (e as unknown as { sourceCapabilities?: { firesTouchEvents?: boolean } }).sourceCapabilities;
+    return Boolean(caps?.firesTouchEvents);
+  }
+
+  private onAnyMouseDown = (e: MouseEvent): void => {
+    if (this.isSyntheticMouseEvent(e)) return;
+    const wasTouch = this.lastInputDevice === 'touch';
     this.lastInputDevice = 'mouse';
+    if (wasTouch) this.emitHud();
   };
 
   private onPointerLockChange = (): void => {
     if (!document.pointerLockElement && this.state === 'PLAYING') {
       if (this.isModalActive) return;
-      // Gamepad players look with the right stick and never had pointer lock.
-      if (this.lastInputDevice === 'gamepad') return;
+      // Gamepad and touch players don't use pointer lock.
+      if (this.lastInputDevice !== 'mouse') return;
       this.pauseGame();
     }
   };
 
   private onMouseMove = (e: MouseEvent): void => {
+    if (this.isSyntheticMouseEvent(e)) return;
     if (Math.abs(e.movementX) + Math.abs(e.movementY) > 3) {
+      const wasTouch = this.lastInputDevice === 'touch';
       this.lastInputDevice = 'mouse';
+      if (wasTouch) this.emitHud();
     }
-    if (this.state !== 'PLAYING') return;
+    if (this.state !== 'PLAYING' || this.lastInputDevice === 'touch') return;
     if (
       document.pointerLockElement === this.renderer.domElement ||
       this.isMouseDown ||
@@ -4567,6 +4665,7 @@ export class FpsGameEngine {
 
   private onMouseDown = (e: MouseEvent): void => {
     if (this.state !== 'PLAYING' || this.isModalActive) return;
+    if (this.isSyntheticMouseEvent(e) || this.lastInputDevice === 'touch') return;
     if (document.pointerLockElement !== this.renderer.domElement) {
       this.requestPointerLock();
     }
@@ -4738,6 +4837,12 @@ export class FpsGameEngine {
     }
 
     // 1. Update Player, Weapon, Camera ADS FOV Zoom, Spatial Valley Ambience, and Map
+    this.combinedAnalogMove.x = THREE.MathUtils.clamp(this.gamepadMove.x + this.touchMove.x, -1, 1);
+    this.combinedAnalogMove.z = THREE.MathUtils.clamp(this.gamepadMove.z + this.touchMove.z, -1, 1);
+    this.combinedAnalogMove.sprint = this.gamepadMove.sprint || this.touchMove.sprint;
+    this.combinedAnalogMove.jump = this.gamepadMove.jump || this.touchJumpQueued;
+    this.touchJumpQueued = false;
+
     this.player.update(
       dt,
       this.keys,
@@ -4748,7 +4853,7 @@ export class FpsGameEngine {
         this.spawnWaterRipple(rx, rz, 1.85);
       },
       this.weapon.adsBlend,
-      this.gamepadMove,
+      this.combinedAnalogMove,
       () => {
         this.triggerGamepadRumble(65, 0.5, 0.35);
       }
@@ -4783,7 +4888,7 @@ export class FpsGameEngine {
           );
         }
         this.adsSnapTimer = Math.max(0, this.adsSnapTimer - dt);
-      } else if (this.weapon.isAds || this.isMouseDown || this.isGamepadFireDown) {
+      } else if (this.weapon.isAds || this.isMouseDown || this.isGamepadFireDown || this.isTouchFireDown) {
         const trackTarget = this.findAimAssistTarget(this.weapon.isAds ? 0.995 : 0.99);
         if (trackTarget) {
           this.player.yaw += trackTarget.yawDiff * Math.min(1, 1.15 * dt);
@@ -4830,7 +4935,7 @@ export class FpsGameEngine {
     this.vmDirLight.target.position.copy(this.dirLight.target.position);
     this.vmDirLight.target.updateMatrixWorld();
 
-    if (this.isMouseDown || this.isGamepadFireDown) {
+    if (this.isMouseDown || this.isGamepadFireDown || this.isTouchFireDown) {
       this.handleShooting();
     }
 
@@ -5015,6 +5120,7 @@ export class FpsGameEngine {
       gamepadConnected: this.gamepadConnected,
       gamepadName: this.gamepadName,
       gamepadLayout: this.gamepadLayout,
+      touchActive: this.lastInputDevice === 'touch',
       floatingDamages: projectedDamages,
       radarBlips,
     });
@@ -5030,6 +5136,7 @@ export class FpsGameEngine {
     window.removeEventListener('blur', this.onWindowBlur);
     document.removeEventListener('visibilitychange', this.onVisibilityChange);
     window.removeEventListener('mousedown', this.onAnyMouseDown, true);
+    window.removeEventListener('touchstart', this.onGlobalTouchStart, true);
     window.removeEventListener('focus', this.onWindowFocus);
     window.removeEventListener('resize', this.onResize);
     window.removeEventListener('contextmenu', this.onContextMenu);

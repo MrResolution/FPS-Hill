@@ -67,7 +67,7 @@ export function PauseMenu({
         <MenuItem label="Quit to main menu" onClick={() => setConfirm('quit')} danger />
       </nav>
 
-      <aside className="absolute right-[5vw] top-[16vh] w-[min(360px,40vw)] ui-panel ui-cut p-5 ui-slide-in-right">
+      <aside className="hidden md:block absolute right-[5vw] top-[16vh] w-[min(360px,40vw)] ui-panel ui-cut p-5 ui-slide-in-right">
         <div className="font-display text-[11px] tracking-[0.3em] text-[var(--ui-accent)] uppercase mb-1">Current mission</div>
         <div className="font-display text-xl font-bold text-white tracking-wider uppercase mb-4">Mossy Hollow · Wave {hud.wave}</div>
         <div className="grid grid-cols-2 gap-2">

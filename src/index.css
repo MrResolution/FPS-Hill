@@ -30,9 +30,15 @@
     font-family: var(--font-sans);
     user-select: none;
     -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent;
     overflow: hidden;
     background: #07090c;
     color: var(--ui-ink);
+  }
+
+  .ui-scroll-y {
+    touch-action: pan-y;
+    -webkit-overflow-scrolling: touch;
   }
 
   button:focus {
