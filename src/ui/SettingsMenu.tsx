@@ -1,7 +1,7 @@
 import React, { useRef } from 'react';
 import { Gamepad2 } from 'lucide-react';
 import { HintBar, KeyCap, PrimaryButton, SectionLabel, Segmented, SettingRow, Slider, Toggle, SecondaryButton } from './primitives';
-import { DEFAULT_SETTINGS, type GameSettings } from './settings';
+import { cloneTouchLayout, DEFAULT_SETTINGS, DEFAULT_TOUCH_LAYOUT, type GameSettings } from './settings';
 import { useMenuNav } from './useMenuNav';
 import { playUiSound } from './uiAudio';
 import { useFullscreen } from './fullscreen';
@@ -9,11 +9,12 @@ import type { FpsGameEngine } from '../game/FpsEngine';
 import type { GamepadLayout } from '../game/GamepadManager';
 import type { QualityPreset } from '../game/MapGenerator';
 
-export type SettingsTab = 'gameplay' | 'graphics' | 'audio' | 'controls';
+export type SettingsTab = 'gameplay' | 'graphics' | 'audio' | 'touch' | 'controls';
 const TABS: { id: SettingsTab; label: string }[] = [
   { id: 'gameplay', label: 'Gameplay' },
   { id: 'graphics', label: 'Graphics' },
   { id: 'audio', label: 'Audio' },
+  { id: 'touch', label: 'Touch' },
   { id: 'controls', label: 'Controls' },
 ];
 
@@ -34,6 +35,7 @@ export function SettingsMenu({
   activeQuality,
   gamepadName,
   gamepadLayout = null,
+  onEditTouchLayout,
   onClose,
 }: {
   engine: React.RefObject<FpsGameEngine | null>;
@@ -45,6 +47,7 @@ export function SettingsMenu({
   activeQuality: QualityPreset;
   gamepadName: string | null;
   gamepadLayout?: GamepadLayout | null;
+  onEditTouchLayout: () => void;
   onClose: () => void;
 }): React.ReactElement {
   const root = useRef<HTMLDivElement | null>(null);
@@ -68,7 +71,7 @@ export function SettingsMenu({
             <div className="font-display text-3xl sm:text-4xl font-bold tracking-[0.16em] text-white uppercase">Settings</div>
           </div>
           <div className="flex items-center gap-3">
-            <SecondaryButton onClick={() => onChange({ ...DEFAULT_SETTINGS })} sound="back">Reset</SecondaryButton>
+            <SecondaryButton onClick={() => onChange({ ...DEFAULT_SETTINGS, touchLayout: cloneTouchLayout(DEFAULT_TOUCH_LAYOUT) })} sound="back">Reset</SecondaryButton>
             <PrimaryButton onClick={onClose} sound="back">Back</PrimaryButton>
           </div>
         </div>
@@ -87,7 +90,7 @@ export function SettingsMenu({
                 if (t.id !== tab) playUiSound('tab');
                 onTab(t.id);
               }}
-              className={`relative px-5 py-3 font-display text-sm font-semibold tracking-[0.2em] uppercase transition-colors cursor-pointer focus:text-white ${
+              className={`relative shrink-0 px-4 sm:px-5 py-3 font-display text-sm font-semibold tracking-[0.2em] uppercase transition-colors cursor-pointer focus:text-white ${
                 tab === t.id ? 'text-white' : 'text-white/45 hover:text-white/80'
               }`}
             >
@@ -190,6 +193,80 @@ export function SettingsMenu({
               <SettingRow label="Ambience" hint="Forest, wind and river">
                 <Slider value={settings.ambienceVolume} min={0} max={1} step={0.01} onChange={(v) => set('ambienceVolume', v)} format={(v) => `${Math.round(v * 100)}`} />
               </SettingRow>
+            </>
+          )}
+
+          {tab === 'touch' && (
+            <>
+              <SectionLabel>Screen Look &amp; Stick</SectionLabel>
+              <SettingRow label="Touch look sensitivity" hint="Drag speed when rotating the camera">
+                <Slider
+                  value={settings.touchLookSensitivity}
+                  min={0.3}
+                  max={3}
+                  step={0.05}
+                  onChange={(v) => set('touchLookSensitivity', v)}
+                  format={(v) => v.toFixed(2)}
+                />
+              </SettingRow>
+              <SettingRow label="Touch ADS sensitivity" hint="Multiplier while aiming down sights">
+                <Slider
+                  value={settings.touchAdsSensitivity}
+                  min={0.3}
+                  max={1.5}
+                  step={0.05}
+                  onChange={(v) => set('touchAdsSensitivity', v)}
+                  format={(v) => `${v.toFixed(2)}×`}
+                />
+              </SettingRow>
+              <SettingRow label="Joystick mode" hint="Floating spawns under thumb; Fixed stays anchored">
+                <Segmented
+                  value={settings.touchJoystickMode}
+                  onChange={(v) => set('touchJoystickMode', v)}
+                  options={[
+                    { value: 'floating', label: 'Floating' },
+                    { value: 'fixed', label: 'Fixed' },
+                  ]}
+                />
+              </SettingRow>
+              <SettingRow label="Auto-sprint on stick push" hint="Pushing move stick to top notch triggers sprint">
+                <Toggle value={settings.touchAutoSprint} onChange={(v) => set('touchAutoSprint', v)} />
+              </SettingRow>
+              <SettingRow label="Secondary fire button" hint="Extra fire trigger on the movement side">
+                <Toggle value={settings.touchShowLeftFire} onChange={(v) => set('touchShowLeftFire', v)} />
+              </SettingRow>
+
+              <div className="h-6" />
+              <SectionLabel>Mobile HUD Appearance &amp; Placement</SectionLabel>
+              <SettingRow label="Button &amp; stick size">
+                <Slider
+                  value={settings.touchScale}
+                  min={0.75}
+                  max={1.4}
+                  step={0.05}
+                  onChange={(v) => set('touchScale', v)}
+                  format={(v) => `${Math.round(v * 100)}%`}
+                />
+              </SettingRow>
+              <SettingRow label="HUD opacity">
+                <Slider
+                  value={settings.touchOpacity}
+                  min={0.35}
+                  max={1}
+                  step={0.05}
+                  onChange={(v) => set('touchOpacity', v)}
+                  format={(v) => `${Math.round(v * 100)}%`}
+                />
+              </SettingRow>
+              <div className="mt-5 flex flex-wrap items-center gap-3">
+                <PrimaryButton onClick={onEditTouchLayout}>Customize HUD layout</PrimaryButton>
+                <SecondaryButton
+                  onClick={() => set('touchLayout', cloneTouchLayout(DEFAULT_TOUCH_LAYOUT))}
+                  sound="back"
+                >
+                  Reset HUD positions
+                </SecondaryButton>
+              </div>
             </>
           )}
 

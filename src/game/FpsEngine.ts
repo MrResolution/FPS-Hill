@@ -1397,6 +1397,8 @@ export class Player {
   /** Settings: look sensitivity, extra multiplier while aiming, inverted Y, 1x FOV */
   public sensitivityMul = 1;
   public adsSensitivityMul = 1;
+  public touchSensitivityMul = 1;
+  public touchAdsSensitivityMul = 0.85;
   public invertY = false;
   public baseFov = 75;
 
@@ -1414,8 +1416,17 @@ export class Player {
   }
 
   public onTouchLook(deltaX: number, deltaY: number, adsBlend = 0, worldFov = 75): void {
-    // Touch drags cover smaller pixel spans than unconstrained mouse, so scale slightly higher
-    this.onMouseMove(deltaX * 1.65, deltaY * 1.45, adsBlend, worldFov);
+    const fovRatio =
+      Math.tan(THREE.MathUtils.degToRad(worldFov * 0.5)) /
+      Math.tan(THREE.MathUtils.degToRad(this.baseFov * 0.5));
+    const scopedMult = THREE.MathUtils.lerp(1.0, Math.max(0.24, fovRatio * 1.08), adsBlend);
+    const userMult =
+      this.touchSensitivityMul * THREE.MathUtils.lerp(1, this.touchAdsSensitivityMul, adsBlend);
+    const sensitivity = 0.0021 * 1.65 * scopedMult * userMult;
+    this.yaw -= deltaX * sensitivity;
+    this.pitch -= deltaY * sensitivity * 0.88 * (this.invertY ? -1 : 1);
+    const maxPitch = Math.PI / 2 - 0.08;
+    this.pitch = THREE.MathUtils.clamp(this.pitch, -maxPitch, maxPitch);
   }
 
   public addRecoil(amount: number): void {
@@ -2911,6 +2922,8 @@ export class FpsGameEngine {
     adsSensitivity: number;
     invertY: boolean;
     aimAssist?: boolean;
+    touchLookSensitivity?: number;
+    touchAdsSensitivity?: number;
     fov: number;
     masterVolume: number;
     ambienceVolume: number;
@@ -2918,6 +2931,12 @@ export class FpsGameEngine {
   }): void {
     this.player.sensitivityMul = s.sensitivity;
     this.player.adsSensitivityMul = s.adsSensitivity;
+    if (typeof s.touchLookSensitivity === 'number') {
+      this.player.touchSensitivityMul = THREE.MathUtils.clamp(s.touchLookSensitivity, 0.2, 4);
+    }
+    if (typeof s.touchAdsSensitivity === 'number') {
+      this.player.touchAdsSensitivityMul = THREE.MathUtils.clamp(s.touchAdsSensitivity, 0.2, 2);
+    }
     this.player.invertY = s.invertY;
     if (typeof s.aimAssist === 'boolean') {
       this.aimAssist = s.aimAssist;

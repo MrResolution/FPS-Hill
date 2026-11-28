@@ -7,8 +7,9 @@ import { DeathScreen } from './ui/DeathScreen';
 import { SettingsMenu, type SettingsTab } from './ui/SettingsMenu';
 import { Hud } from './ui/Hud';
 import { TouchHud } from './ui/TouchHud';
+import { TouchLayoutEditor } from './ui/TouchLayoutEditor';
 import { MapOverlay } from './ui/MapOverlay';
-import { loadRecord, loadSettings, saveRecord, saveSettings, type GameSettings, type PersonalRecord } from './ui/settings';
+import { loadRecord, loadSettings, saveRecord, saveSettings, type GameSettings, type PersonalRecord, type TouchHudLayout } from './ui/settings';
 import { enterFullscreen, isTouchDevice } from './ui/fullscreen';
 import { playUiSound, setUiAudioHandler } from './ui/uiAudio';
 
@@ -69,6 +70,7 @@ export default function App(): React.ReactElement {
   const [settings, setSettings] = useState<GameSettings>(() => loadSettings());
   const [record, setRecord] = useState<PersonalRecord>(() => loadRecord());
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [touchEditorOpen, setTouchEditorOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('gameplay');
   const [mapOpen, setMapOpen] = useState(false);
   const [isNewBest, setIsNewBest] = useState(false);
@@ -99,8 +101,8 @@ export default function App(): React.ReactElement {
 
   // Menus pause gameplay input
   useEffect(() => {
-    engineRef.current?.setModalActive(settingsOpen);
-  }, [settingsOpen]);
+    engineRef.current?.setModalActive(settingsOpen || touchEditorOpen);
+  }, [settingsOpen, touchEditorOpen]);
 
   // ---- Personal record (best wave/score, lifetime kills) ----
   const lastKills = useRef(0);
@@ -203,10 +205,11 @@ export default function App(): React.ReactElement {
           showFps={settings.showFps}
         />
       )}
-      {!loading && hud.state === 'PLAYING' && hud.touchActive && !mapOpen && !settingsOpen && (
+      {!loading && hud.state === 'PLAYING' && hud.touchActive && !mapOpen && !settingsOpen && !touchEditorOpen && (
         <TouchHud
           engine={e}
           hud={hud}
+          settings={settings}
           onPause={() => e.current?.pauseGame()}
           onToggleMap={() => setMapOpen((m) => !m)}
         />
@@ -260,10 +263,10 @@ export default function App(): React.ReactElement {
         />
       )}
 
-      {settingsOpen && !loading && (
+      {settingsOpen && !touchEditorOpen && !loading && (
         <SettingsMenu
           engine={e}
-          enabled={settingsOpen}
+          enabled={settingsOpen && !touchEditorOpen}
           tab={settingsTab}
           onTab={setSettingsTab}
           settings={settings}
@@ -271,7 +274,22 @@ export default function App(): React.ReactElement {
           activeQuality={hud.quality}
           gamepadName={hud.gamepadConnected ? hud.gamepadName : null}
           gamepadLayout={hud.gamepadConnected ? hud.gamepadLayout : null}
+          onEditTouchLayout={() => setTouchEditorOpen(true)}
           onClose={closeSettings}
+        />
+      )}
+
+      {touchEditorOpen && !loading && (
+        <TouchLayoutEditor
+          layout={settings.touchLayout}
+          scale={settings.touchScale}
+          opacity={settings.touchOpacity}
+          showLeftFire={settings.touchShowLeftFire}
+          onSave={(nextLayout: TouchHudLayout) => {
+            updateSettings({ ...settings, touchLayout: nextLayout });
+            setTouchEditorOpen(false);
+          }}
+          onCancel={() => setTouchEditorOpen(false)}
         />
       )}
 
