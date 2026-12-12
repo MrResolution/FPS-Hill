@@ -2,8 +2,8 @@
  * In-game HUD: compass, mission status, kill feed, minimap, health, ammo,
  * crosshair, hit markers, damage indicators and banners.
  */
-import React, { useEffect, useRef } from 'react';
-import { Cross, Maximize2, Minimize2 } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { Check, Copy, Cross, Maximize2, Minimize2, Wifi } from 'lucide-react';
 import type { HudSnapshot } from '../game/FpsEngine';
 import { KeyCap } from './primitives';
 import { useFullscreen } from './fullscreen';
@@ -58,6 +58,7 @@ export function Hud({
 
       <Compass hud={hud} />
       <MissionStatus hud={hud} />
+      <WaitingRoomBadge hud={hud} />
       <KillFeed hud={hud} />
       <div className={`absolute top-3.5 flex items-center gap-3 ${hud.touchActive ? 'right-[9.2rem]' : 'top-4 right-5'}`}>
         {showFps && (
@@ -164,7 +165,143 @@ function Compass({ hud }: { hud: HudSnapshot }): React.ReactElement {
   );
 }
 
+function NetMetaBadges({ hud }: { hud: HudSnapshot }): React.ReactElement {
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-2">
+      {hud.roomCode && (
+        <span className="px-2 py-0.5 bg-black/55 border border-white/15 font-mono-tabular text-[11px] tracking-[0.18em] text-white/85 uppercase">
+          ROOM {hud.roomCode}
+        </span>
+      )}
+      {hud.pingMs !== null && (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 bg-black/55 border border-white/15 font-mono-tabular text-[11px] text-emerald-300/90">
+          <Wifi className="w-3 h-3" />
+          {Math.round(hud.pingMs)} ms
+        </span>
+      )}
+    </div>
+  );
+}
+
+function WaitingRoomBadge({ hud }: { hud: HudSnapshot }): React.ReactElement | null {
+  const [copied, setCopied] = useState(false);
+  if (hud.gameMode === 'SOLO' || hud.netRole !== 'host' || hud.peerConnected || !hud.roomCode) {
+    return null;
+  }
+  const copyCode = () => {
+    if (!hud.roomCode) return;
+    void navigator.clipboard?.writeText(hud.roomCode);
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1800);
+  };
+  const unlocked = !document.pointerLockElement;
+  return (
+    <div className="absolute top-20 left-1/2 -translate-x-1/2 ui-panel ui-cut-sm px-4 py-2 flex items-center gap-3 ui-fade-in">
+      <span className="w-2 h-2 rounded-full bg-[var(--ui-accent)] animate-pulse" />
+      <div className="text-left">
+        <div className="font-display text-[10px] tracking-[0.28em] text-white/60 uppercase">Waiting for friend</div>
+        <div className="font-display text-sm font-bold tracking-[0.22em] text-white uppercase">
+          Room Code: <span className="font-mono-tabular text-[var(--ui-accent)]">{hud.roomCode}</span>
+        </div>
+      </div>
+      {unlocked && (
+        <button
+          type="button"
+          onClick={copyCode}
+          className="pointer-events-auto px-2.5 py-1 bg-white/10 hover:bg-white/20 border border-white/20 text-[11px] font-display tracking-[0.16em] uppercase text-white flex items-center gap-1 cursor-pointer"
+        >
+          {copied ? <Check className="w-3 h-3 text-emerald-300" /> : <Copy className="w-3 h-3" />}
+          <span>{copied ? 'Copied' : 'Copy'}</span>
+        </button>
+      )}
+    </div>
+  );
+}
+
 function MissionStatus({ hud }: { hud: HudSnapshot }): React.ReactElement {
+  if (hud.gameMode === 'PVP_1V1') {
+    return (
+      <div className="absolute top-5 left-6 ui-text-shadow">
+        <div className="flex items-center gap-2 mb-1.5">
+          <span className="font-display text-[11px] tracking-[0.3em] text-[var(--ui-accent)] uppercase">1v1 PvP</span>
+          <span className="text-white/30">·</span>
+          <span className="font-display text-[11px] tracking-[0.2em] text-white/70 uppercase">
+            First to {hud.targetKills}
+          </span>
+        </div>
+        <div className="ui-panel ui-cut-sm px-3.5 py-2 flex items-center gap-4">
+          <div>
+            <div className="font-display text-[10px] tracking-[0.24em] text-[var(--ui-accent)] uppercase">You</div>
+            <div className="font-mono-tabular text-2xl font-bold text-white leading-none mt-0.5">{hud.kills}</div>
+          </div>
+          <div className="font-display text-xs tracking-[0.2em] text-white/40 uppercase">vs</div>
+          <div>
+            <div className="font-display text-[10px] tracking-[0.24em] text-white/65 uppercase">
+              {hud.peerConnected ? 'Friend' : 'Waiting'}
+            </div>
+            <div className="font-mono-tabular text-2xl font-bold text-white/90 leading-none mt-0.5">{hud.peerKills}</div>
+          </div>
+        </div>
+        <NetMetaBadges hud={hud} />
+      </div>
+    );
+  }
+
+  if (hud.gameMode === 'COOP_WAVES') {
+    const allyPct = Math.max(0, Math.min(100, hud.peerHp));
+    return (
+      <div className="absolute top-5 left-6 ui-text-shadow">
+        <div className="flex items-baseline gap-3">
+          <span className="font-display text-xs tracking-[0.3em] text-[var(--ui-accent)] uppercase">Wave</span>
+          <span className="font-display text-3xl font-bold text-white leading-none">{hud.wave}</span>
+        </div>
+        <div className="mt-2 flex items-center gap-2">
+          <span className="w-2 h-2 rotate-45 bg-red-500" />
+          <span className="font-display text-sm font-semibold tracking-[0.16em] text-white/90 uppercase">
+            {hud.enemiesRemaining} {hud.enemiesRemaining === 1 ? 'hostile' : 'hostiles'} remaining
+          </span>
+        </div>
+        <div className="mt-1 font-mono-tabular text-sm text-white/70">
+          <span className="text-white/45 font-display tracking-[0.2em] text-[11px] mr-2">SCORE</span>
+          {hud.score.toLocaleString()}
+        </div>
+
+        {/* Compact Ally card */}
+        <div className="mt-2.5 ui-panel ui-cut-sm px-3 py-2 w-52">
+          <div className="flex items-center justify-between text-[11px]">
+            <span className="font-display font-bold tracking-[0.2em] text-[#22d3ee] uppercase">Ally</span>
+            <span className="font-mono-tabular text-white/70">
+              {hud.peerConnected ? `${hud.peerKills} kills` : 'Offline'}
+            </span>
+          </div>
+          {!hud.peerConnected ? (
+            <div className="mt-1 font-display text-[11px] tracking-[0.14em] text-white/60 uppercase">
+              Waiting for friend
+            </div>
+          ) : !hud.peerAlive ? (
+            <div className="mt-1 font-display text-[11px] font-semibold tracking-[0.18em] text-red-400 uppercase">
+              Downed
+            </div>
+          ) : (
+            <div className="mt-1.5 flex items-center gap-2">
+              <div className="flex-1 h-1.5 bg-white/15 overflow-hidden">
+                <div
+                  className={`h-full transition-all duration-150 ${
+                    allyPct <= 30 ? 'bg-red-400' : 'bg-[#22d3ee]'
+                  }`}
+                  style={{ width: `${allyPct}%` }}
+                />
+              </div>
+              <span className="font-mono-tabular text-[11px] text-white/85 w-7 text-right">{Math.round(allyPct)}</span>
+            </div>
+          )}
+        </div>
+
+        <NetMetaBadges hud={hud} />
+      </div>
+    );
+  }
+
   return (
     <div className="absolute top-5 left-6 ui-text-shadow">
       <div className="flex items-baseline gap-3">
@@ -190,6 +327,13 @@ function KillFeed({ hud }: { hud: HudSnapshot }): React.ReactElement {
     <div className={`absolute right-5 flex flex-col items-end gap-1.5 ${hud.touchActive ? 'top-44' : 'top-20 right-6'}`}>
       {hud.killFeed.map((k) => {
         const fade = Math.max(0, Math.min(1, (4.5 - k.age) / 0.6));
+        const text = k.label
+          ? k.headshot
+            ? `${k.label} · Headshot`
+            : k.label
+          : k.headshot
+            ? 'Headshot'
+            : 'Hostile eliminated';
         return (
           <div
             key={k.id}
@@ -197,9 +341,9 @@ function KillFeed({ hud }: { hud: HudSnapshot }): React.ReactElement {
             style={{ opacity: fade }}
           >
             <span className={`font-display text-sm font-bold tracking-[0.18em] uppercase ${k.headshot ? 'text-[var(--ui-accent)]' : 'text-white'}`}>
-              {k.headshot ? 'Headshot' : 'Hostile eliminated'}
+              {text}
             </span>
-            <span className="font-mono-tabular text-sm font-bold text-white/85">+{k.points}</span>
+            {k.points > 0 && <span className="font-mono-tabular text-sm font-bold text-white/85">+{k.points}</span>}
           </div>
         );
       })}
@@ -454,6 +598,18 @@ function Minimap({ hud }: { hud: HudSnapshot }): React.ReactElement {
         ctx.closePath();
         ctx.fill();
         ctx.strokeStyle = 'rgba(0,0,0,0.8)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      } else if (b.type === 'ally') {
+        ctx.fillStyle = '#22d3ee';
+        ctx.beginPath();
+        ctx.moveTo(x, y - 4.5);
+        ctx.lineTo(x + 4.5, y);
+        ctx.lineTo(x, y + 4.5);
+        ctx.lineTo(x - 4.5, y);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(0,0,0,0.85)';
         ctx.lineWidth = 1;
         ctx.stroke();
       } else {

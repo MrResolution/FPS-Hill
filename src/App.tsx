@@ -4,6 +4,7 @@ import { LoadingScreen } from './ui/LoadingScreen';
 import { TitleScreen } from './ui/TitleScreen';
 import { PauseMenu } from './ui/PauseMenu';
 import { DeathScreen } from './ui/DeathScreen';
+import { MatchEndScreen } from './ui/MatchEndScreen';
 import { SettingsMenu, type SettingsTab } from './ui/SettingsMenu';
 import { Hud } from './ui/Hud';
 import { TouchHud } from './ui/TouchHud';
@@ -15,6 +16,20 @@ import { playUiSound, setUiAudioHandler } from './ui/uiAudio';
 
 const INITIAL_HUD: HudSnapshot = {
   state: 'START',
+  gameMode: 'SOLO',
+  netRole: 'offline',
+  netStatus: 'disconnected',
+  netError: null,
+  roomCode: null,
+  pingMs: null,
+  peerConnected: false,
+  peerHp: 100,
+  peerAlive: false,
+  peerKills: 0,
+  peerDeaths: 0,
+  peerScore: 0,
+  targetKills: 10,
+  matchWinner: null,
   isLoading: true,
   loadProgress: 0,
   loadDetail: 'Preparing',
@@ -74,6 +89,8 @@ export default function App(): React.ReactElement {
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('gameplay');
   const [mapOpen, setMapOpen] = useState(false);
   const [isNewBest, setIsNewBest] = useState(false);
+  const [onlineBusy, setOnlineBusy] = useState<null | 'host' | 'join'>(null);
+  const [onlineError, setOnlineError] = useState<string | null>(null);
 
   // ---- Engine lifecycle ----
   useEffect(() => {
@@ -120,7 +137,7 @@ export default function App(): React.ReactElement {
 
   const prevState = useRef(hud.state);
   useEffect(() => {
-    if (hud.state === 'GAMEOVER' && prevState.current !== 'GAMEOVER') {
+    if (hud.state === 'GAMEOVER' && prevState.current !== 'GAMEOVER' && hud.gameMode === 'SOLO') {
       setRecord((r) => {
         const best = hud.score > r.bestScore || hud.wave > r.bestWave;
         setIsNewBest(best && hud.score > 0);
@@ -129,9 +146,16 @@ export default function App(): React.ReactElement {
         return next;
       });
     }
-    if (hud.state !== 'PLAYING') setMapOpen(false);
+    if (hud.state !== 'PLAYING' || hud.matchWinner !== null) setMapOpen(false);
     prevState.current = hud.state;
-  }, [hud.state, hud.score, hud.wave]);
+  }, [hud.state, hud.score, hud.wave, hud.gameMode, hud.matchWinner]);
+
+  // Release pointer lock if a match ends
+  useEffect(() => {
+    if (hud.matchWinner !== null && document.pointerLockElement) {
+      document.exitPointerLock();
+    }
+  }, [hud.matchWinner]);
 
   // ---- Tactical map: M key, or View/Back on a controller ----
   useEffect(() => {
@@ -187,17 +211,48 @@ export default function App(): React.ReactElement {
     setSettingsOpen(true);
   };
 
+  const handleHostOnline = useCallback(async (mode: 'COOP_WAVES' | 'PVP_1V1', targetKills: number) => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    setOnlineError(null);
+    setOnlineBusy('host');
+    try {
+      if (isTouchDevice()) void enterFullscreen();
+      await engine.hostOnlineGame(mode, targetKills);
+    } catch (err) {
+      setOnlineError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setOnlineBusy(null);
+    }
+  }, []);
+
+  const handleJoinOnline = useCallback(async (code: string) => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    setOnlineError(null);
+    setOnlineBusy('join');
+    try {
+      if (isTouchDevice()) void enterFullscreen();
+      await engine.joinOnlineGame(code);
+    } catch (err) {
+      setOnlineError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setOnlineBusy(null);
+    }
+  }, []);
+
   const e = engineRef;
   const loading = hud.isLoading;
   const showTitle = !loading && hud.state === 'START' && !settingsOpen;
-  const showPause = !loading && hud.state === 'PAUSED' && !settingsOpen;
-  const showDeath = !loading && hud.state === 'GAMEOVER' && !settingsOpen;
+  const showMatchEnd = !loading && hud.state !== 'START' && hud.matchWinner !== null && !settingsOpen;
+  const showPause = !loading && hud.state === 'PAUSED' && hud.matchWinner === null && !settingsOpen;
+  const showDeath = !loading && hud.state === 'GAMEOVER' && hud.matchWinner === null && !settingsOpen;
 
   return (
     <div className="relative w-screen h-dvh overflow-hidden bg-black select-none">
       <div ref={canvasMountRef} className="fixed inset-0 w-full h-full z-0" />
 
-      {!loading && hud.state === 'PLAYING' && (
+      {!loading && hud.state === 'PLAYING' && hud.matchWinner === null && (
         <Hud
           hud={hud}
           showMinimap={settings.showMinimap && !mapOpen}
@@ -205,7 +260,7 @@ export default function App(): React.ReactElement {
           showFps={settings.showFps}
         />
       )}
-      {!loading && hud.state === 'PLAYING' && hud.touchActive && !mapOpen && !settingsOpen && !touchEditorOpen && (
+      {!loading && hud.state === 'PLAYING' && hud.matchWinner === null && hud.touchActive && !mapOpen && !settingsOpen && !touchEditorOpen && (
         <TouchHud
           engine={e}
           hud={hud}
@@ -214,7 +269,7 @@ export default function App(): React.ReactElement {
           onToggleMap={() => setMapOpen((m) => !m)}
         />
       )}
-      {!loading && mapOpen && hud.state === 'PLAYING' && (
+      {!loading && mapOpen && hud.state === 'PLAYING' && hud.matchWinner === null && (
         <MapOverlay
           hud={hud}
           onClose={() => {
@@ -228,12 +283,22 @@ export default function App(): React.ReactElement {
         <TitleScreen
           engine={e}
           enabled={showTitle}
+          hud={hud}
           record={record}
           gamepadName={hud.gamepadConnected ? hud.gamepadName : null}
+          onlineBusy={onlineBusy}
+          onlineError={onlineError}
           onPlay={() => {
             if (isTouchDevice()) void enterFullscreen();
             e.current?.startGame();
           }}
+          onHostOnline={(mode, targetKills) => {
+            void handleHostOnline(mode, targetKills);
+          }}
+          onJoinOnline={(code) => {
+            void handleJoinOnline(code);
+          }}
+          onClearOnlineError={() => setOnlineError(null)}
           onSettings={() => openSettings('gameplay')}
           onControls={() => openSettings('controls')}
         />
@@ -246,7 +311,10 @@ export default function App(): React.ReactElement {
           hud={hud}
           onResume={() => e.current?.resumeGame()}
           onSettings={() => openSettings('gameplay')}
-          onRestart={() => e.current?.restartGame()}
+          onRestart={() => {
+            if (hud.gameMode === 'SOLO') e.current?.restartGame();
+            else e.current?.rematchOnlineGame();
+          }}
           onQuit={() => e.current?.quitToMenu()}
         />
       )}
@@ -258,8 +326,21 @@ export default function App(): React.ReactElement {
           hud={hud}
           isNewBest={isNewBest}
           onRespawn={() => e.current?.respawnPlayer()}
-          onRestart={() => e.current?.restartGame()}
+          onRestart={() => {
+            if (hud.gameMode === 'SOLO') e.current?.restartGame();
+            else e.current?.rematchOnlineGame();
+          }}
           onQuit={() => e.current?.quitToMenu()}
+        />
+      )}
+
+      {showMatchEnd && (
+        <MatchEndScreen
+          engine={e}
+          enabled={showMatchEnd}
+          hud={hud}
+          onRematch={() => e.current?.rematchOnlineGame()}
+          onLeave={() => e.current?.leaveOnlineGame()}
         />
       )}
 

@@ -3,6 +3,7 @@ import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment
 import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
 import {
   CONFIG,
+  MAP_LANDMARKS,
   MossyHollowMap,
   QualityPreset,
   MapCollider,
@@ -13,10 +14,22 @@ import {
   GamepadTelemetry,
 } from './GamepadManager';
 import { Enemy, PLAYER_EYE_HEIGHT } from './Enemy';
+import { RemotePlayer } from './RemotePlayer';
+import { PeerSession } from '../net/PeerSession';
+import type {
+  GameMode,
+  NetAppMessage,
+  NetEnemyState,
+  NetPickupItem,
+  NetPlayerState,
+  NetRole,
+  NetStatus,
+} from '../net/protocol';
 import { PostFX, ResolutionScaler } from './PostFX';
 import type { UiSoundType } from '../ui/uiAudio';
 
 export { Enemy };
+export type { GameMode, NetRole, NetStatus };
 
 export type GameState = 'START' | 'PLAYING' | 'PAUSED' | 'GAMEOVER';
 
@@ -32,7 +45,7 @@ export interface FloatingDamage {
 export interface RadarBlip {
   x: number;
   z: number;
-  type: 'enemy' | 'health' | 'ammo';
+  type: 'enemy' | 'health' | 'ammo' | 'ally';
 }
 
 export interface KillFeedEntry {
@@ -41,10 +54,25 @@ export interface KillFeedEntry {
   points: number;
   /** Seconds since the kill */
   age: number;
+  label?: string;
 }
 
 export interface HudSnapshot {
   state: GameState;
+  gameMode: GameMode;
+  netRole: NetRole;
+  netStatus: NetStatus;
+  netError: string | null;
+  roomCode: string | null;
+  pingMs: number | null;
+  peerConnected: boolean;
+  peerHp: number;
+  peerAlive: boolean;
+  peerKills: number;
+  peerDeaths: number;
+  peerScore: number;
+  targetKills: number;
+  matchWinner: 'host' | 'guest' | 'draw' | 'coop_defeat' | null;
   /** True until the map is generated AND the models/textures have loaded */
   isLoading: boolean;
   /** 0..1 overall loading progress */
@@ -2612,6 +2640,7 @@ export class Weapon {
 // 5. PICKUP MANAGER (8 Landmark Pads with 60s Respawn + Combat Drops)
 // ============================================================================
 export interface PickupItem {
+  id: number;
   group: THREE.Group;
   type: 'health' | 'ammo';
   position: THREE.Vector3;
@@ -2625,6 +2654,8 @@ export interface PickupItem {
 export class PickupManager {
   public pickups: PickupItem[] = [];
   private scene: THREE.Scene;
+  private nextPickupId = 1;
+  private pendingClaims = new Map<number, number>();
 
   constructor(scene: THREE.Scene) {
     this.scene = scene;
@@ -2635,6 +2666,8 @@ export class PickupManager {
       this.scene.remove(p.group);
     }
     this.pickups = [];
+    this.nextPickupId = 1;
+    this.pendingClaims.clear();
 
     // 4 Fixed Health Packs (Outpost, Lake Dock, North Forest Hut, West Stone Hut)
     for (const pad of CONFIG.HEALTH_PADS) {
@@ -2652,8 +2685,14 @@ export class PickupManager {
   public createPickup(
     type: 'health' | 'ammo',
     groundPos: THREE.Vector3,
-    isFixedPad = false
-  ): void {
+    isFixedPad = false,
+    id?: number
+  ): PickupItem {
+    const itemId = id ?? this.nextPickupId++;
+    if (itemId >= this.nextPickupId) {
+      this.nextPickupId = itemId + 1;
+    }
+
     const group = new THREE.Group();
     const baseY = groundPos.y + 0.48;
     group.position.set(groundPos.x, baseY, groundPos.z);
@@ -2695,7 +2734,8 @@ export class PickupManager {
     }
 
     this.scene.add(group);
-    this.pickups.push({
+    const item: PickupItem = {
+      id: itemId,
       group,
       type,
       position: new THREE.Vector3(groundPos.x, baseY, groundPos.z),
@@ -2704,18 +2744,99 @@ export class PickupManager {
       active: true,
       isFixedPad,
       respawnTimer: 0,
-    });
+    };
+    this.pickups.push(item);
+    return item;
   }
 
-  public update(dt: number, player: Player, weapon: Weapon, audio: AudioManager): void {
+  public exportNetworkState(): NetPickupItem[] {
+    return this.pickups.map((p) => ({
+      id: p.id,
+      type: p.type,
+      x: p.position.x,
+      y: p.baseY - 0.48,
+      z: p.position.z,
+      active: p.active,
+    }));
+  }
+
+  public applyNetworkState(items: NetPickupItem[]): void {
+    const incomingIds = new Set<number>();
+    for (const item of items) {
+      incomingIds.add(item.id);
+    }
+
+    for (let i = this.pickups.length - 1; i >= 0; i--) {
+      const p = this.pickups[i];
+      if (!incomingIds.has(p.id)) {
+        this.scene.remove(p.group);
+        this.pickups.splice(i, 1);
+      }
+    }
+
+    for (const item of items) {
+      let existing = this.pickups.find((p) => p.id === item.id);
+      if (!existing) {
+        existing = this.createPickup(
+          item.type,
+          new THREE.Vector3(item.x, item.y, item.z),
+          item.id <= 8,
+          item.id
+        );
+      } else {
+        existing.baseY = item.y + 0.48;
+        existing.position.set(item.x, existing.baseY, item.z);
+        existing.group.position.x = item.x;
+        existing.group.position.z = item.z;
+      }
+      if (item.active) {
+        this.pendingClaims.delete(item.id);
+      }
+      existing.active = item.active;
+      existing.group.visible = item.active;
+    }
+  }
+
+  public claimById(pickupId: number): 'health' | 'ammo' | null {
+    const idx = this.pickups.findIndex((p) => p.id === pickupId && p.active);
+    if (idx === -1) return null;
+    const type = this.pickups[idx].type;
+    this.consumePickup(idx);
+    return type;
+  }
+
+  public update(
+    dt: number,
+    player: Player,
+    weapon: Weapon,
+    audio: AudioManager,
+    options?: {
+      canPickUp?: boolean;
+      isGuest?: boolean;
+      onGuestClaim?: (pickupId: number, type: 'health' | 'ammo') => void;
+    }
+  ): boolean {
+    const canPickUp = options?.canPickUp ?? true;
+    const isGuest = options?.isGuest ?? false;
+    let changed = false;
+
+    for (const [id, timer] of this.pendingClaims) {
+      const next = timer - dt;
+      if (next <= 0) this.pendingClaims.delete(id);
+      else this.pendingClaims.set(id, next);
+    }
+
     for (let i = this.pickups.length - 1; i >= 0; i--) {
       const p = this.pickups[i];
 
       if (!p.active) {
-        p.respawnTimer -= dt;
-        if (p.respawnTimer <= 0) {
-          p.active = true;
-          p.group.visible = true;
+        if (!isGuest && p.isFixedPad) {
+          p.respawnTimer -= dt;
+          if (p.respawnTimer <= 0) {
+            p.active = true;
+            p.group.visible = true;
+            changed = true;
+          }
         }
         continue;
       }
@@ -2724,23 +2845,48 @@ export class PickupManager {
       p.group.rotation.y += dt * 1.8;
       p.group.position.y = p.baseY + Math.sin(p.phase) * 0.12;
 
+      if (!canPickUp) continue;
+
       const dx = player.position.x - p.position.x;
       const dy = player.position.y - p.baseY;
       const dz = player.position.z - p.position.z;
       const distSq = dx * dx + dy * dy * 0.3 + dz * dz;
 
       if (distSq < 2.6) {
-        if (p.type === 'health' && player.hp < player.maxHp) {
+        const needsHealth = p.type === 'health' && player.hp < player.maxHp;
+        const needsAmmo = p.type === 'ammo' && weapon.reserveAmmo < 210;
+        if (!needsHealth && !needsAmmo) continue;
+
+        if (isGuest) {
+          if (this.pendingClaims.has(p.id)) continue;
+          this.pendingClaims.set(p.id, 0.75);
+          if (needsHealth) {
+            player.hp = Math.min(player.maxHp, player.hp + 30);
+            audio.playPickup(true);
+          } else {
+            weapon.reserveAmmo = Math.min(210, weapon.reserveAmmo + 30);
+            audio.playPickup(false);
+          }
+          p.active = false;
+          p.group.visible = false;
+          options?.onGuestClaim?.(p.id, p.type);
+          continue;
+        }
+
+        if (needsHealth) {
           player.hp = Math.min(player.maxHp, player.hp + 30);
           audio.playPickup(true);
           this.consumePickup(i);
-        } else if (p.type === 'ammo' && weapon.reserveAmmo < 210) {
+          changed = true;
+        } else {
           weapon.reserveAmmo = Math.min(210, weapon.reserveAmmo + 30);
           audio.playPickup(false);
           this.consumePickup(i);
+          changed = true;
         }
       }
     }
+    return changed;
   }
 
   private consumePickup(index: number): void {
@@ -2896,13 +3042,39 @@ export class FpsGameEngine {
   private loadingDone = false;
   public deaths = 0;
   private spawnProtection = 0;
-  private killFeed: { id: number; headshot: boolean; points: number; time: number }[] = [];
+  private killFeed: { id: number; headshot: boolean; points: number; time: number; label?: string }[] = [];
   private nextKillId = 1;
   private lastAttackerRole: string | null = null;
   /** Field of view at 1x (no scope), from settings */
   private baseFov = 75;
   public aimAssist = true;
   private adsSnapTimer = 0;
+
+  // Dual-mode 2-player multiplayer state
+  public gameMode: GameMode = 'SOLO';
+  public peerSession = new PeerSession();
+  public remotePlayer: RemotePlayer | null = null;
+  private targetKills = 10;
+  private matchWinner: 'host' | 'guest' | 'draw' | 'coop_defeat' | null = null;
+  private peerHp = 100;
+  private peerAlive = false;
+  private peerKills = 0;
+  private peerDeaths = 0;
+  private peerScore = 0;
+  private peerSpawnProtection = 0;
+  private prevPeerDeaths = 0;
+  private lastPvpHitWasHeadshot = false;
+  private playerStateSendAccum = 0;
+  private enemyStateSendAccum = 0;
+  private pendingPickupSync: NetPickupItem[] | null = null;
+  private latestPeerState: NetPlayerState | null = null;
+  private helloWaiter: {
+    resolve: (msg: Extract<NetAppMessage, { kind: 'hello' }>) => void;
+    reject: (err: Error) => void;
+    timer: number;
+  } | null = null;
+  private mapReadyWaiters: Array<() => void> = [];
+  private unsubPeerStatus: (() => void) | null = null;
 
   /** Loading screen stays until the map exists and assets loaded (25 s cap for slow networks). */
   private isLoadingScreen(): boolean {
@@ -2955,9 +3127,9 @@ export class FpsGameEngine {
 
   /** Back on your feet at the spawn point, same wave, 3 s of spawn protection. */
   public respawnPlayer(): void {
-    if (this.state !== 'GAMEOVER') return;
+    if (this.state !== 'GAMEOVER' || this.matchWinner !== null) return;
     this.audio.init();
-    this.player.reset(this.map);
+    this.placePlayerForRespawn();
     this.weapon.reset();
     this.isRmbDown = false;
     this.isScopeToggled = false;
@@ -2967,12 +3139,25 @@ export class FpsGameEngine {
     this.state = 'PLAYING';
     this.clock.getDelta();
     this.audio.playPlayerSpawn(true);
-    if (this.lastInputDevice === 'mouse') this.requestPointerLock();
+    if (this.gameMode !== 'SOLO' && this.peerSession.isConnected) {
+      this.peerSession.sendEvent({
+        kind: 'playerRespawn',
+        x: this.player.position.x,
+        y: this.player.position.y,
+        z: this.player.position.z,
+      });
+      this.sendPlayerStateNow();
+    }
+    if (this.lastInputDevice === 'mouse' && !this.isModalActive) this.requestPointerLock();
     this.emitHud();
   }
 
   /** Abandon the match and return to the title screen. */
   public quitToMenu(): void {
+    if (this.gameMode !== 'SOLO' || this.peerSession.role !== 'offline') {
+      this.leaveOnlineGame();
+      return;
+    }
     for (const e of this.enemies) e.dispose(this.scene);
     this.enemies = [];
     Enemy.resetSquad();
@@ -2981,6 +3166,734 @@ export class FpsGameEngine {
     this.isMouseDown = false;
     this.clearScopeInput();
     if (document.pointerLockElement) document.exitPointerLock();
+    this.emitHud();
+  }
+
+  // ==========================================================================
+  // ONLINE MULTIPLAYER LIFECYCLE (COOP_WAVES & PVP_1V1)
+  // ==========================================================================
+
+  private initPeerSessionHandlers(): void {
+    this.unsubPeerStatus = this.peerSession.subscribeStatus(() => {
+      if (!this.isDisposed) this.emitHud();
+    });
+    this.peerSession.setHandlers({
+      onMessage: (msg) => {
+        this.handleNetMessage(msg);
+      },
+      onConnected: (role) => {
+        this.handlePeerConnected(role);
+      },
+      onDisconnected: (reason) => {
+        this.handlePeerDisconnected(reason);
+      },
+      onPing: () => {
+        if (!this.isDisposed && this.state !== 'START') this.emitHud();
+      },
+    });
+  }
+
+  private getRemoteInitialSpawn(): THREE.Vector3 {
+    const spot =
+      this.gameMode === 'PVP_1V1'
+        ? this.peerSession.role === 'host'
+          ? MAP_LANDMARKS[6]
+          : CONFIG.PLAYER_SPAWN
+        : { x: CONFIG.PLAYER_SPAWN.x + 2.5, z: CONFIG.PLAYER_SPAWN.z };
+    const y = this.map ? this.map.getSupportHeightAt(spot.x, spot.z, 10) : 0;
+    return new THREE.Vector3(spot.x, y + PLAYER_EYE_HEIGHT, spot.z);
+  }
+
+  private placePlayerAtLandmark(x: number, z: number, yaw: number): void {
+    this.player.reset(this.map);
+    const groundY = this.map.getSupportHeightAt(x, z, 15);
+    this.player.position.set(x, groundY + this.player.eyeHeight, z);
+    this.player.yaw = yaw;
+    this.player.pitch = 0;
+    this.player.recoilPitch = 0;
+  }
+
+  private placePlayerForInitialSpawn(): void {
+    if (this.gameMode === 'PVP_1V1') {
+      if (this.peerSession.role === 'guest') {
+        const northHut = MAP_LANDMARKS[6];
+        this.placePlayerAtLandmark(northHut.x, northHut.z, Math.atan2(northHut.x, northHut.z));
+      } else {
+        this.placePlayerAtLandmark(CONFIG.PLAYER_SPAWN.x, CONFIG.PLAYER_SPAWN.z, 0);
+      }
+      return;
+    }
+    if (this.gameMode === 'COOP_WAVES' && this.peerSession.role === 'guest') {
+      this.placePlayerAtLandmark(CONFIG.PLAYER_SPAWN.x + 2.5, CONFIG.PLAYER_SPAWN.z, 0);
+      return;
+    }
+    this.player.reset(this.map);
+  }
+
+  private placePlayerForRespawn(): void {
+    if (this.gameMode === 'PVP_1V1' && this.remotePlayer) {
+      const rx = this.remotePlayer.group.position.x;
+      const rz = this.remotePlayer.group.position.z;
+      let best = MAP_LANDMARKS[0];
+      let bestDistSq = -1;
+      for (const lm of MAP_LANDMARKS) {
+        const dx = lm.x - rx;
+        const dz = lm.z - rz;
+        const dSq = dx * dx + dz * dz;
+        if (dSq > bestDistSq) {
+          bestDistSq = dSq;
+          best = lm;
+        }
+      }
+      const yaw = Math.atan2(best.x, best.z);
+      this.placePlayerAtLandmark(best.x, best.z, yaw);
+      return;
+    }
+    this.placePlayerForInitialSpawn();
+  }
+
+  private spawnRemotePlayerAvatar(): void {
+    if (this.remotePlayer) {
+      this.remotePlayer.dispose(this.scene);
+      this.remotePlayer = null;
+    }
+    this.remotePlayer = new RemotePlayer(this.scene, this.getRemoteInitialSpawn(), this.isSoftwareGl);
+    if (this.latestPeerState) {
+      this.remotePlayer.applySnapshot(this.latestPeerState);
+      this.latestPeerState = null;
+    }
+  }
+
+  private resetPeerCounters(): void {
+    this.peerHp = 100;
+    this.peerAlive = false;
+    this.peerKills = 0;
+    this.peerDeaths = 0;
+    this.peerScore = 0;
+    this.peerSpawnProtection = 0;
+    this.prevPeerDeaths = 0;
+    this.lastPvpHitWasHeadshot = false;
+    this.latestPeerState = null;
+  }
+
+  private rejectHelloWaiter(err: Error): void {
+    if (!this.helloWaiter) return;
+    clearTimeout(this.helloWaiter.timer);
+    const { reject } = this.helloWaiter;
+    this.helloWaiter = null;
+    reject(err);
+  }
+
+  public async hostOnlineGame(mode: 'COOP_WAVES' | 'PVP_1V1', targetKills = 10): Promise<string> {
+    this.audio.init();
+    this.rejectHelloWaiter(new Error('Starting a new hosted match.'));
+    if (this.remotePlayer) {
+      this.remotePlayer.dispose(this.scene);
+      this.remotePlayer = null;
+    }
+    this.pendingPickupSync = null;
+    this.gameMode = mode;
+    this.targetKills = Math.max(1, Math.floor(targetKills));
+    this.matchWinner = null;
+    this.resetPeerCounters();
+
+    const nextSeed = Math.floor(1000 + Math.random() * 90000);
+    await this.ensureMapSeed(nextSeed);
+
+    const code = await this.peerSession.host();
+    if (this.isDisposed) return code;
+
+    this.state = 'PLAYING';
+    this.resetMatch();
+    this.clock.getDelta();
+    this.audio.playPlayerSpawn(false);
+    if (this.lastInputDevice === 'mouse' && !this.isModalActive) {
+      this.requestPointerLock();
+    }
+    this.emitHud();
+    return code;
+  }
+
+  public async joinOnlineGame(roomCode: string): Promise<void> {
+    this.audio.init();
+    this.rejectHelloWaiter(new Error('Joining a new match.'));
+    if (this.remotePlayer) {
+      this.remotePlayer.dispose(this.scene);
+      this.remotePlayer = null;
+    }
+    this.pendingPickupSync = null;
+    this.matchWinner = null;
+    this.resetPeerCounters();
+
+    const helloPromise = new Promise<Extract<NetAppMessage, { kind: 'hello' }>>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        if (this.helloWaiter) {
+          this.helloWaiter = null;
+          reject(new Error('Timed out waiting for host match setup.'));
+        }
+      }, 15000);
+      this.helloWaiter = { resolve, reject, timer };
+    });
+
+    try {
+      await this.peerSession.join(roomCode);
+      const hello = await helloPromise;
+      if (this.isDisposed) return;
+
+      this.gameMode = hello.mode;
+      this.targetKills = hello.targetKills;
+      this.matchWinner = null;
+
+      await this.ensureMapSeed(hello.seed);
+      if (this.isDisposed) return;
+
+      this.state = 'PLAYING';
+      this.resetMatch();
+      this.wave = hello.wave;
+
+      if (this.pendingPickupSync) {
+        this.pickupManager.applyNetworkState(this.pendingPickupSync);
+        this.pendingPickupSync = null;
+      }
+
+      this.spawnRemotePlayerAvatar();
+      this.peerAlive = true;
+      this.peerHp = 100;
+      this.clock.getDelta();
+      this.audio.playPlayerSpawn(false);
+      this.sendPlayerStateNow();
+      if (this.lastInputDevice === 'mouse' && !this.isModalActive) {
+        this.requestPointerLock();
+      }
+      this.emitHud();
+    } catch (err) {
+      this.rejectHelloWaiter(err instanceof Error ? err : new Error(String(err)));
+      this.peerSession.dispose();
+      this.gameMode = 'SOLO';
+      this.emitHud();
+      throw err;
+    }
+  }
+
+  public leaveOnlineGame(): void {
+    this.rejectHelloWaiter(new Error('Left online game.'));
+    this.peerSession.dispose();
+    if (this.remotePlayer) {
+      this.remotePlayer.dispose(this.scene);
+      this.remotePlayer = null;
+    }
+    for (const e of this.enemies) e.dispose(this.scene);
+    this.enemies = [];
+    Enemy.resetSquad();
+    this.pendingPickupSync = null;
+    this.gameMode = 'SOLO';
+    this.targetKills = 10;
+    this.matchWinner = null;
+    this.resetPeerCounters();
+    this.state = 'START';
+    this.keys = {};
+    this.isMouseDown = false;
+    this.clearScopeInput();
+    if (document.pointerLockElement) document.exitPointerLock();
+    this.emitHud();
+  }
+
+  public rematchOnlineGame(): void {
+    if (this.gameMode === 'SOLO') {
+      this.restartGame();
+      return;
+    }
+    if (!this.peerSession.isConnected) return;
+
+    this.audio.init();
+    this.matchWinner = null;
+    this.resetPeerCounters();
+    if (this.remotePlayer) {
+      this.remotePlayer.dispose(this.scene);
+      this.remotePlayer = null;
+    }
+
+    this.state = 'PLAYING';
+    this.resetMatch();
+    this.spawnRemotePlayerAvatar();
+    this.peerAlive = true;
+    this.peerHp = 100;
+    this.clock.getDelta();
+    this.audio.playPlayerSpawn(false);
+
+    this.peerSession.sendEvent({
+      kind: 'rematch',
+      mode: this.gameMode,
+      seed: this.seed,
+      targetKills: this.targetKills,
+    });
+    if (this.peerSession.role === 'host') {
+      this.sendPickupSyncNow();
+      if (this.gameMode === 'COOP_WAVES') {
+        this.sendEnemyStateNow();
+      }
+    }
+    this.sendPlayerStateNow();
+    if (this.lastInputDevice === 'mouse' && !this.isModalActive) {
+      this.requestPointerLock();
+    }
+    this.emitHud();
+  }
+
+  private handlePeerConnected(role: NetRole): void {
+    if (this.isDisposed || this.gameMode === 'SOLO') return;
+    if (role === 'host') {
+      this.resetPeerCounters();
+      this.spawnRemotePlayerAvatar();
+      this.peerAlive = true;
+      this.peerHp = 100;
+      this.peerSession.sendEvent({
+        kind: 'hello',
+        mode: this.gameMode,
+        seed: this.seed,
+        targetKills: this.targetKills,
+        wave: this.wave,
+      });
+      this.sendPickupSyncNow();
+      if (this.gameMode === 'COOP_WAVES') {
+        this.sendEnemyStateNow();
+        if (this.waveBannerText) {
+          this.peerSession.sendEvent({
+            kind: 'waveBanner',
+            wave: this.wave,
+            bannerText: this.waveBannerText,
+          });
+        }
+      }
+      this.sendPlayerStateNow();
+      this.emitHud();
+    }
+  }
+
+  private handlePeerDisconnected(reason: string): void {
+    if (this.isDisposed) return;
+    if (this.helloWaiter) {
+      this.rejectHelloWaiter(new Error(reason || 'Disconnected from host.'));
+    }
+    if (this.remotePlayer) {
+      this.remotePlayer.dispose(this.scene);
+      this.remotePlayer = null;
+    }
+    this.peerAlive = false;
+    if (this.gameMode !== 'SOLO' && this.state !== 'START') {
+      this.waveBannerText = reason.toUpperCase();
+      this.waveBannerTimer = 3.2;
+    }
+    this.emitHud();
+  }
+
+  private sendPlayerStateNow(): void {
+    if (this.gameMode === 'SOLO' || !this.peerSession.isConnected) return;
+    const alive = this.state !== 'GAMEOVER' && this.state !== 'START';
+    this.peerSession.sendState({
+      kind: 'pState',
+      state: {
+        x: this.player.position.x,
+        y: this.player.position.y,
+        z: this.player.position.z,
+        yaw: this.player.yaw,
+        pitch: this.player.pitch,
+        vx: this.player.velocity.x,
+        vz: this.player.velocity.z,
+        isSprinting: this.player.isSprinting,
+        isGrounded: this.player.isGrounded,
+        adsBlend: this.weapon.adsBlend,
+        isReloading: this.weapon.isReloading,
+        reloadProgress: this.weapon.isReloading
+          ? Math.min(1, this.weapon.reloadTimer / this.weapon.reloadDuration)
+          : 0,
+        hp: Math.ceil(this.player.hp),
+        deaths: this.deaths,
+        kills: this.kills,
+        headshots: this.headshots,
+        score: this.score,
+        alive,
+        spawnProtection: Math.max(0, this.spawnProtection),
+      },
+    });
+  }
+
+  private sendEnemyStateNow(): void {
+    if (this.gameMode !== 'COOP_WAVES' || this.peerSession.role !== 'host' || !this.peerSession.isConnected) {
+      return;
+    }
+    const enemies: NetEnemyState[] = [];
+    let enemiesRemaining = 0;
+    for (let i = 0; i < this.enemies.length; i++) {
+      const e = this.enemies[i];
+      if (e.state === 'CHASING') enemiesRemaining++;
+      const snap = e.getNetworkSnapshot();
+      enemies.push({ ...snap, aimWanted: snap.aimWanted ? 1 : 0 });
+    }
+    this.peerSession.sendState({
+      kind: 'eState',
+      wave: this.wave,
+      enemiesRemaining,
+      enemies,
+    });
+  }
+
+  private sendPickupSyncNow(): void {
+    if (this.gameMode === 'SOLO' || this.peerSession.role !== 'host' || !this.peerSession.isConnected) {
+      return;
+    }
+    this.peerSession.sendEvent({
+      kind: 'pickupSync',
+      pickups: this.pickupManager.exportNetworkState(),
+    });
+  }
+
+  private computeSpatialPan(fromX: number, fromZ: number): { dist: number; pan: number } {
+    const dx = fromX - this.player.position.x;
+    const dz = fromZ - this.player.position.z;
+    const dist = Math.hypot(dx, dz);
+    const rightX = Math.cos(this.player.yaw);
+    const rightZ = -Math.sin(this.player.yaw);
+    const pan = dist > 0.01 ? THREE.MathUtils.clamp((dx * rightX + dz * rightZ) / dist, -1, 1) : 0;
+    return { dist, pan };
+  }
+
+  private checkPvpWinCondition(guestKillsOverride?: number): void {
+    if (this.gameMode !== 'PVP_1V1' || this.peerSession.role !== 'host' || this.matchWinner !== null) {
+      return;
+    }
+    const hostKills = this.kills;
+    const guestKills = guestKillsOverride ?? this.peerKills;
+    if (hostKills < this.targetKills && guestKills < this.targetKills) return;
+
+    const winner: 'host' | 'guest' | 'draw' =
+      hostKills >= this.targetKills && guestKills >= this.targetKills
+        ? 'draw'
+        : hostKills >= this.targetKills
+        ? 'host'
+        : 'guest';
+
+    this.matchWinner = winner;
+    this.isMouseDown = false;
+    this.clearScopeInput();
+    if (document.pointerLockElement) document.exitPointerLock();
+
+    this.peerSession.sendEvent({
+      kind: 'matchEnd',
+      winner,
+      hostKills,
+      guestKills,
+      hostDeaths: this.deaths,
+      guestDeaths: this.peerDeaths,
+      wave: this.wave,
+    });
+    this.emitHud();
+  }
+
+  private handleNetMessage(msg: NetAppMessage): void {
+    if (this.isDisposed) return;
+
+    switch (msg.kind) {
+      case 'hello': {
+        if (this.helloWaiter) {
+          clearTimeout(this.helloWaiter.timer);
+          const { resolve } = this.helloWaiter;
+          this.helloWaiter = null;
+          resolve(msg);
+        }
+        break;
+      }
+
+      case 'pState': {
+        const s = msg.state;
+        this.peerHp = s.hp;
+        this.peerAlive = s.alive;
+        this.peerKills = s.kills;
+        this.peerDeaths = s.deaths;
+        this.peerScore = s.score;
+        this.peerSpawnProtection = s.spawnProtection;
+
+        if (this.gameMode === 'PVP_1V1' && s.deaths > this.prevPeerDeaths) {
+          this.prevPeerDeaths = s.deaths;
+          const wasHeadshot = this.lastPvpHitWasHeadshot;
+          this.lastPvpHitWasHeadshot = false;
+          const points = wasHeadshot ? 150 : 100;
+          this.kills++;
+          if (wasHeadshot) this.headshots++;
+          this.score += points;
+          this.killFeed.push({
+            id: this.nextKillId++,
+            headshot: wasHeadshot,
+            points,
+            time: this.clock.elapsedTime,
+            label: 'ELIMINATED',
+          });
+          if (this.killFeed.length > 6) this.killFeed.shift();
+          const { dist, pan } = this.computeSpatialPan(s.x, s.z);
+          this.audio.playEnemyDeath(wasHeadshot, dist, pan);
+          this.sendPlayerStateNow();
+          this.checkPvpWinCondition(s.kills);
+        } else if (this.gameMode === 'PVP_1V1' && this.peerSession.role === 'host') {
+          this.checkPvpWinCondition(s.kills);
+        }
+
+        if (this.remotePlayer) {
+          this.remotePlayer.applySnapshot(s);
+        } else {
+          this.latestPeerState = s;
+        }
+        break;
+      }
+
+      case 'eState': {
+        if (this.peerSession.role !== 'guest' || this.gameMode !== 'COOP_WAVES') return;
+        if (!this.map || this.isGenerating || this.state === 'START') return;
+
+        this.wave = msg.wave;
+        const incomingIds = new Set<number>();
+        const byId = new Map<number, Enemy>();
+        for (const e of this.enemies) byId.set(e.id, e);
+
+        for (const snap of msg.enemies) {
+          incomingIds.add(snap.id);
+          let enemy = byId.get(snap.id);
+          if (!enemy && snap.state !== 'DEAD') {
+            enemy = new Enemy(
+              this.scene,
+              new THREE.Vector3(snap.x, snap.y, snap.z),
+              5.0,
+              this.isSoftwareGl,
+              snap.role,
+              snap.skill,
+              snap.id
+            );
+            this.enemies.push(enemy);
+            byId.set(snap.id, enemy);
+          }
+          enemy?.applyNetworkSnapshot({ ...snap, aimWanted: Boolean(snap.aimWanted) });
+        }
+
+        for (let i = this.enemies.length - 1; i >= 0; i--) {
+          const e = this.enemies[i];
+          if (!incomingIds.has(e.id) && e.state !== 'DYING') {
+            e.dispose(this.scene);
+            this.enemies.splice(i, 1);
+          }
+        }
+        break;
+      }
+
+      case 'shotFired': {
+        if (this.state === 'START') return;
+        _vec3A.set(msg.fromX, msg.fromY, msg.fromZ);
+        _vec3B.set(msg.toX, msg.toY, msg.toZ);
+        if (msg.source === 'player') {
+          this.spawnTracer(_vec3A, _vec3B, 0x7dd3fc, 0.08);
+          this.remotePlayer?.triggerShot();
+        } else {
+          this.spawnTracer(_vec3A, _vec3B, 0xffb35c, 0.09);
+          if (msg.enemyId !== undefined) {
+            const enemy = this.enemies.find((e) => e.id === msg.enemyId);
+            enemy?.triggerRemoteShot();
+          }
+        }
+        const { dist, pan } = this.computeSpatialPan(msg.fromX, msg.fromZ);
+        this.audio.playEnemyShot(dist, pan);
+        break;
+      }
+
+      case 'playerHit': {
+        if (this.state !== 'PLAYING' || this.matchWinner !== null || this.spawnProtection > 0) return;
+        this.lastAttackerRole =
+          msg.killerRole ?? (this.peerSession.role === 'host' ? 'GUEST' : 'HOST');
+        this.player.hp = Math.max(0, this.player.hp - msg.damage);
+        this.damageFlash = Math.min(1, this.damageFlash + 0.45);
+        if (!this.lastAttackerPos) this.lastAttackerPos = new THREE.Vector3();
+        this.lastAttackerPos.set(msg.attackerX, msg.attackerY, msg.attackerZ);
+        this.damageAngleTimer = 1.1;
+
+        if (this.player.hp <= 0) {
+          this.deaths++;
+          this.audio.playPlayerDeath();
+          this.triggerGamepadRumble(320, 1.0, 0.7);
+          this.state = 'GAMEOVER';
+          this.isMouseDown = false;
+          this.clearScopeInput();
+          if (document.pointerLockElement) document.exitPointerLock();
+          if (this.gameMode === 'PVP_1V1') {
+            this.killFeed.push({
+              id: this.nextKillId++,
+              headshot: msg.isHeadshot,
+              points: 0,
+              time: this.clock.elapsedTime,
+              label: 'KIA',
+            });
+            if (this.killFeed.length > 6) this.killFeed.shift();
+          }
+          this.sendPlayerStateNow();
+          this.emitHud();
+          return;
+        }
+
+        const now = this.clock.elapsedTime;
+        if (now > this.hurtSoundCooldown) {
+          this.hurtSoundCooldown = now + 0.25;
+          this.audio.playHurt();
+        }
+        this.triggerGamepadRumble(140, 0.8, 0.45);
+        break;
+      }
+
+      case 'playerRespawn': {
+        this.peerAlive = true;
+        this.peerHp = 100;
+        this.remotePlayer?.setAlive(true, _vec3A.set(msg.x, msg.y, msg.z));
+        break;
+      }
+
+      case 'enemyHit': {
+        if (this.peerSession.role !== 'host' || this.gameMode !== 'COOP_WAVES') return;
+        const enemy = this.enemies.find((e) => e.id === msg.enemyId);
+        if (!enemy || enemy.state !== 'CHASING') return;
+        const killed = enemy.takeDamage(
+          msg.damage,
+          _vec3A.set(msg.fromX, msg.fromY, msg.fromZ),
+          msg.isHeadshot
+        );
+        if (killed) {
+          const { dist, pan } = this.computeSpatialPan(enemy.group.position.x, enemy.group.position.z);
+          this.audio.playEnemyDeath(msg.isHeadshot, dist, pan);
+          const points = msg.isHeadshot ? 150 : 100;
+          this.killFeed.push({
+            id: this.nextKillId++,
+            headshot: msg.isHeadshot,
+            points,
+            time: this.clock.elapsedTime,
+            label: 'ALLY',
+          });
+          if (this.killFeed.length > 6) this.killFeed.shift();
+          this.peerSession.sendEvent({
+            kind: 'enemyKilled',
+            enemyId: enemy.id,
+            isHeadshot: msg.isHeadshot,
+            points,
+            killerRole: 'guest',
+          });
+          if (Math.random() < 0.45) {
+            const dropType =
+              this.player.hp < 60 || this.peerHp < 60
+                ? 'health'
+                : Math.random() < 0.55
+                ? 'ammo'
+                : 'health';
+            this.pickupManager.createPickup(dropType, enemy.group.position, false);
+            this.sendPickupSyncNow();
+          }
+        }
+        break;
+      }
+
+      case 'enemyKilled': {
+        if (this.peerSession.role !== 'guest' || this.gameMode !== 'COOP_WAVES') return;
+        const enemy = this.enemies.find((e) => e.id === msg.enemyId);
+        if (enemy) {
+          const { dist, pan } = this.computeSpatialPan(enemy.group.position.x, enemy.group.position.z);
+          this.audio.playEnemyDeath(msg.isHeadshot, dist, pan);
+          if (enemy.state === 'CHASING') {
+            enemy.takeDamage(enemy.hp + 999, this.camera.position, msg.isHeadshot);
+          }
+        }
+        if (msg.killerRole === 'guest') {
+          this.kills++;
+          if (msg.isHeadshot) this.headshots++;
+          this.score += msg.points;
+        }
+        this.killFeed.push({
+          id: this.nextKillId++,
+          headshot: msg.isHeadshot,
+          points: msg.points,
+          time: this.clock.elapsedTime,
+          label: msg.killerRole === 'guest' ? 'YOU' : 'ALLY',
+        });
+        if (this.killFeed.length > 6) this.killFeed.shift();
+        break;
+      }
+
+      case 'waveBanner': {
+        if (this.peerSession.role !== 'guest') return;
+        this.wave = msg.wave;
+        this.waveBannerText = msg.bannerText;
+        this.waveBannerTimer = 2.8;
+        if (msg.bannerText.includes('INBOUND')) {
+          this.audio.playWaveStart();
+        }
+        break;
+      }
+
+      case 'pickupSync': {
+        if (this.peerSession.role !== 'guest') return;
+        if (!this.map || this.isGenerating || this.state === 'START') {
+          this.pendingPickupSync = msg.pickups;
+          return;
+        }
+        this.pickupManager.applyNetworkState(msg.pickups);
+        break;
+      }
+
+      case 'pickupClaim': {
+        if (this.peerSession.role !== 'host') return;
+        this.pickupManager.claimById(msg.pickupId);
+        this.sendPickupSyncNow();
+        break;
+      }
+
+      case 'matchEnd': {
+        this.matchWinner = msg.winner;
+        this.isMouseDown = false;
+        this.clearScopeInput();
+        if (document.pointerLockElement) document.exitPointerLock();
+        this.emitHud();
+        break;
+      }
+
+      case 'rematch': {
+        if (this.gameMode === 'SOLO') return;
+        void this.applyRemoteRematch(msg);
+        break;
+      }
+    }
+  }
+
+  private async applyRemoteRematch(msg: Extract<NetAppMessage, { kind: 'rematch' }>): Promise<void> {
+    this.audio.init();
+    this.gameMode = msg.mode;
+    this.targetKills = msg.targetKills;
+    this.matchWinner = null;
+    this.resetPeerCounters();
+    if (this.remotePlayer) {
+      this.remotePlayer.dispose(this.scene);
+      this.remotePlayer = null;
+    }
+
+    await this.ensureMapSeed(msg.seed);
+    if (this.isDisposed) return;
+
+    this.state = 'PLAYING';
+    this.resetMatch();
+    this.spawnRemotePlayerAvatar();
+    this.peerAlive = true;
+    this.peerHp = 100;
+    this.clock.getDelta();
+    this.audio.playPlayerSpawn(false);
+
+    if (this.peerSession.role === 'host') {
+      this.sendPickupSyncNow();
+      if (this.gameMode === 'COOP_WAVES') this.sendEnemyStateNow();
+    }
+    this.sendPlayerStateNow();
+    if (this.lastInputDevice === 'mouse' && !this.isModalActive) {
+      this.requestPointerLock();
+    }
     this.emitHud();
   }
   private slowFrameTime = 0;
@@ -2992,6 +3905,7 @@ export class FpsGameEngine {
   constructor(container: HTMLElement, onHudUpdate: (snapshot: HudSnapshot) => void) {
     this.container = container;
     this.onHudUpdate = onHudUpdate;
+    this.initPeerSessionHandlers();
 
     // 1. Software WebGL detection (and GPU name for the default quality)
     let gpuName = '';
@@ -3244,7 +4158,22 @@ export class FpsGameEngine {
     this.generateMapWithLoadingBar(nextSeed);
   }
 
-  private generateMapWithLoadingBar(targetSeed: number): void {
+  private async ensureMapSeed(targetSeed: number): Promise<void> {
+    if (this.isGenerating) {
+      await new Promise<void>((resolve) => {
+        this.mapReadyWaiters.push(resolve);
+      });
+    }
+    if (this.map && this.seed === targetSeed && !this.isGenerating) {
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      this.mapReadyWaiters.push(resolve);
+      this.generateMapWithLoadingBar(targetSeed, true);
+    });
+  }
+
+  private generateMapWithLoadingBar(targetSeed: number, skipAutoReset = false): void {
     this.seed = targetSeed;
     CONFIG.SEED = targetSeed;
     this.isGenerating = true;
@@ -3266,7 +4195,7 @@ export class FpsGameEngine {
 
         // A new map always means a new match: old enemies, waves and score
         // belong to the old terrain. Paused stays paused (on the fresh match).
-        if (this.state === 'PLAYING' || this.state === 'PAUSED') {
+        if (!skipAutoReset && (this.state === 'PLAYING' || this.state === 'PAUSED')) {
           this.resetMatch();
         } else {
           for (const e of this.enemies) {
@@ -3290,6 +4219,8 @@ export class FpsGameEngine {
       } finally {
         this.generationProgress = 100;
         this.isGenerating = false;
+        const waiters = this.mapReadyWaiters.splice(0);
+        for (const resolve of waiters) resolve();
         this.emitHud();
       }
     }, 40);
@@ -3488,7 +4419,7 @@ export class FpsGameEngine {
     r.mesh.visible = true;
   }
 
-  private spawnShotBallistics(targetPoint: THREE.Vector3): void {
+  private spawnShotBallistics(targetPoint: THREE.Vector3, outMuzzle?: THREE.Vector3): void {
     // Compute world-space ACR suppressor tip & ejection port positions from camera (blended for ADS)
     _forward.set(0, 0, -1).applyQuaternion(this.camera.quaternion).normalize();
     _right.set(1, 0, 0).applyQuaternion(this.camera.quaternion).normalize();
@@ -3504,6 +4435,7 @@ export class FpsGameEngine {
       .addScaledVector(_right, muzzleRight)
       .addScaledVector(up, muzzleUp)
       .addScaledVector(_forward, muzzleFwd);
+    if (outMuzzle) outMuzzle.copy(muzzlePos);
 
     // 1. Spawn Ballistic Tracer Beam from ACR suppressor tip to targetPoint
     const dist = muzzlePos.distanceTo(targetPoint);
@@ -3750,24 +4682,50 @@ export class FpsGameEngine {
     }
   }
 
-  // Section 8: Spawn enemies at the 8 edge points, >= 60u from player & outside player view
+  // Section 8: Spawn enemies at the 8 edge points, >= 60u from players & outside player view
   private spawnWave(waveNum: number): void {
+    if (this.gameMode === 'PVP_1V1') return;
+    if (this.gameMode === 'COOP_WAVES' && this.peerSession.role === 'guest') return;
+
     this.wave = waveNum;
     const count = 3 + (waveNum - 1) * 2;
     const speed = Math.min(8.2, 4.6 + (waveNum - 1) * 0.4);
 
-    const playerForwardX = -Math.sin(this.player.yaw);
-    const playerForwardZ = -Math.cos(this.player.yaw);
+    const observers: { x: number; z: number; fx: number; fz: number }[] = [];
+    if (this.state !== 'GAMEOVER') {
+      observers.push({
+        x: this.player.position.x,
+        z: this.player.position.z,
+        fx: -Math.sin(this.player.yaw),
+        fz: -Math.cos(this.player.yaw),
+      });
+    }
+    if (this.gameMode === 'COOP_WAVES' && this.remotePlayer && this.remotePlayer.alive) {
+      const rpPos = this.remotePlayer.getWorldPosition(this.remoteEyePos);
+      const ry = this.remotePlayer.group.rotation.y - Math.PI;
+      observers.push({
+        x: rpPos.x,
+        z: rpPos.z,
+        fx: -Math.sin(ry),
+        fz: -Math.cos(ry),
+      });
+    }
 
-    // Filter eligible spawn points: >= 60u from player and outside player FOV cone (dot < 0.45)
-    const eligible = CONFIG.ENEMY_SPAWNS.filter((sp) => {
-      const dx = sp.x - this.player.position.x;
-      const dz = sp.z - this.player.position.z;
-      const dist = Math.hypot(dx, dz);
-      if (dist < 60) return false;
-      const dot = (dx / dist) * playerForwardX + (dz / dist) * playerForwardZ;
-      return dot < 0.45;
-    });
+    // Filter eligible spawn points: >= 60u from all alive players and outside FOV cones (dot < 0.45)
+    const eligible =
+      observers.length === 0
+        ? CONFIG.ENEMY_SPAWNS
+        : CONFIG.ENEMY_SPAWNS.filter((sp) => {
+            for (const obs of observers) {
+              const dx = sp.x - obs.x;
+              const dz = sp.z - obs.z;
+              const dist = Math.hypot(dx, dz);
+              if (dist < 60) return false;
+              const dot = (dx / dist) * obs.fx + (dz / dist) * obs.fz;
+              if (dot >= 0.45) return false;
+            }
+            return true;
+          });
 
     const pool = eligible.length > 0 ? eligible : CONFIG.ENEMY_SPAWNS;
 
@@ -3791,9 +4749,19 @@ export class FpsGameEngine {
     this.waveBannerText = `WAVE ${waveNum} — ${count} HOSTILES INBOUND`;
     this.waveBannerTimer = 2.6;
     this.audio.playWaveStart();
+
+    if (this.gameMode === 'COOP_WAVES' && this.peerSession.role === 'host' && this.peerSession.isConnected) {
+      this.peerSession.sendEvent({
+        kind: 'waveBanner',
+        wave: this.wave,
+        bannerText: this.waveBannerText,
+      });
+      this.sendEnemyStateNow();
+    }
   }
 
   private handleShooting(): void {
+    if (this.matchWinner !== null) return;
     if (!this.weapon.tryFire(this.audio)) return;
 
     this.triggerGamepadRumble(45, 0.42, 0.68);
@@ -3824,12 +4792,17 @@ export class FpsGameEngine {
       const o = this.map.shootables[i];
       if (o !== this.map.terrainMesh) targets.push(o);
     }
-    for (let i = 0; i < this.enemies.length; i++) {
-      // Skip enemies hidden by distance culling: they can't be seen, so they
-      // shouldn't be hittable through the fog either.
-      if (this.enemies[i].state === 'CHASING' && this.enemies[i].group.visible) {
-        targets.push(this.enemies[i].group);
+    if (this.gameMode !== 'PVP_1V1') {
+      for (let i = 0; i < this.enemies.length; i++) {
+        // Skip enemies hidden by distance culling: they can't be seen, so they
+        // shouldn't be hittable through the fog either.
+        if (this.enemies[i].state === 'CHASING' && this.enemies[i].group.visible) {
+          targets.push(this.enemies[i].group);
+        }
       }
+    } else if (this.remotePlayer && this.remotePlayer.alive && this.remotePlayer.group.visible) {
+      // PVP_1V1: RemotePlayer is shootable (friendly fire is OFF in COOP_WAVES).
+      targets.push(this.remotePlayer.group);
     }
 
     this.raycaster.far = groundHit ? groundHit.distance : 400;
@@ -3847,7 +4820,8 @@ export class FpsGameEngine {
 
     if (objectHit || groundHit) {
       const hit = (objectHit ?? groundHit)!;
-      this.spawnShotBallistics(hit.point);
+      this.shotEnd.copy(hit.point);
+      this.spawnShotBallistics(hit.point, this.shotMuzzle);
 
       let normal: THREE.Vector3;
       if (objectHit && objectHit.face) {
@@ -3865,7 +4839,11 @@ export class FpsGameEngine {
         normal = new THREE.Vector3(0, 1, 0);
       }
 
-      const userData = hit.object.userData as { enemy?: Enemy; isHead?: boolean };
+      const userData = hit.object.userData as {
+        enemy?: Enemy;
+        remotePlayer?: RemotePlayer;
+        isHead?: boolean;
+      };
       if (userData && userData.enemy) {
         const enemy = userData.enemy;
         const isHeadshot = Boolean(userData.isHead);
@@ -3888,38 +4866,111 @@ export class FpsGameEngine {
           age: 0,
         });
 
-        const killed = enemy.takeDamage(damage, this.camera.position, isHeadshot);
-        if (killed) {
-          const edx = enemy.group.position.x - this.player.position.x;
-          const edz = enemy.group.position.z - this.player.position.z;
-          const eDist = Math.hypot(edx, edz);
-          const rightX = Math.cos(this.player.yaw);
-          const rightZ = -Math.sin(this.player.yaw);
-          const ePan = eDist > 0.01 ? THREE.MathUtils.clamp((edx * rightX + edz * rightZ) / eDist, -1, 1) : 0;
-          this.audio.playEnemyDeath(isHeadshot, eDist, ePan);
+        if (this.gameMode === 'COOP_WAVES' && this.peerSession.role === 'guest') {
+          enemy.flashHit(this.camera.position, isHeadshot);
+          this.peerSession.sendEvent({
+            kind: 'enemyHit',
+            enemyId: enemy.id,
+            damage,
+            isHeadshot,
+            fromX: this.camera.position.x,
+            fromY: this.camera.position.y,
+            fromZ: this.camera.position.z,
+          });
+        } else {
+          const killed = enemy.takeDamage(damage, this.camera.position, isHeadshot);
+          if (killed) {
+            const { dist: eDist, pan: ePan } = this.computeSpatialPan(
+              enemy.group.position.x,
+              enemy.group.position.z
+            );
+            this.audio.playEnemyDeath(isHeadshot, eDist, ePan);
 
-          this.kills++;
-          if (isHeadshot) this.headshots++;
-          const points = isHeadshot ? 150 : 100;
-          this.score += points;
-          this.killFeed.push({ id: this.nextKillId++, headshot: isHeadshot, points, time: this.clock.elapsedTime });
-          if (this.killFeed.length > 6) this.killFeed.shift();
+            this.kills++;
+            if (isHeadshot) this.headshots++;
+            const points = isHeadshot ? 150 : 100;
+            this.score += points;
+            this.killFeed.push({
+              id: this.nextKillId++,
+              headshot: isHeadshot,
+              points,
+              time: this.clock.elapsedTime,
+              label: this.gameMode === 'COOP_WAVES' ? 'YOU' : undefined,
+            });
+            if (this.killFeed.length > 6) this.killFeed.shift();
 
-          if (Math.random() < 0.45) {
-            const dropType =
-              this.player.hp < 60 ? 'health' : Math.random() < 0.55 ? 'ammo' : 'health';
-            this.pickupManager.createPickup(dropType, enemy.group.position, false);
+            if (this.gameMode === 'COOP_WAVES' && this.peerSession.role === 'host' && this.peerSession.isConnected) {
+              this.peerSession.sendEvent({
+                kind: 'enemyKilled',
+                enemyId: enemy.id,
+                isHeadshot,
+                points,
+                killerRole: 'host',
+              });
+            }
+
+            if (Math.random() < 0.45) {
+              const dropType =
+                this.player.hp < 60 ? 'health' : Math.random() < 0.55 ? 'ammo' : 'health';
+              this.pickupManager.createPickup(dropType, enemy.group.position, false);
+              if (this.gameMode === 'COOP_WAVES' && this.peerSession.role === 'host') {
+                this.sendPickupSyncNow();
+              }
+            }
           }
+        }
+      } else if (userData && userData.remotePlayer && this.gameMode === 'PVP_1V1') {
+        const isHeadshot = Boolean(userData.isHead);
+        const damage = isHeadshot ? 70 : 35;
+
+        this.spawnImpactEffects(hit.point, normal, true);
+        if (this.peerSpawnProtection <= 0) {
+          this.audio.playHit(isHeadshot);
+          if (isHeadshot) {
+            this.triggerGamepadRumble(75, 0.65, 0.9);
+          }
+          this.hitMarkerTimer = 0.16;
+          this.hitMarkerHeadshot = isHeadshot;
+          this.lastPvpHitWasHeadshot = isHeadshot;
+          this.floatingDamages.push({
+            id: this.nextDamageId++,
+            worldPos: hit.point.clone().add(new THREE.Vector3(0, 0.25, 0)),
+            amount: damage,
+            isHeadshot,
+            age: 0,
+          });
+          userData.remotePlayer.flashHit(this.camera.position, isHeadshot);
+          this.peerSession.sendEvent({
+            kind: 'playerHit',
+            damage,
+            isHeadshot,
+            attackerX: this.player.position.x,
+            attackerY: this.player.position.y,
+            attackerZ: this.player.position.z,
+          });
         }
       } else {
         this.spawnImpactEffects(hit.point, normal, false);
       }
     } else {
       // Sky shot tracer
-      const farPoint = _vec3C
+      this.shotEnd
         .copy(this.camera.position)
         .addScaledVector(this.raycaster.ray.direction, 90);
-      this.spawnShotBallistics(farPoint);
+      this.spawnShotBallistics(this.shotEnd, this.shotMuzzle);
+    }
+
+    if (this.gameMode !== 'SOLO' && this.peerSession.isConnected) {
+      this.peerSession.sendEvent({
+        kind: 'shotFired',
+        fromX: this.shotMuzzle.x,
+        fromY: this.shotMuzzle.y,
+        fromZ: this.shotMuzzle.z,
+        toX: this.shotEnd.x,
+        toY: this.shotEnd.y,
+        toZ: this.shotEnd.z,
+        source: 'player',
+      });
     }
   }
 
@@ -3939,7 +4990,7 @@ export class FpsGameEngine {
   private hurtSoundCooldown = 0;
 
   private onEnemyHitPlayer = (dmg: number, attackerPos: THREE.Vector3, role?: string): void => {
-    if (this.state !== 'PLAYING') return;
+    if (this.state !== 'PLAYING' || this.matchWinner !== null) return;
     if (this.spawnProtection > 0) return;
     if (role) this.lastAttackerRole = role;
     this.player.hp = Math.max(0, this.player.hp - dmg);
@@ -3949,6 +5000,7 @@ export class FpsGameEngine {
     this.damageAngleTimer = 1.1;
     // Bursts land several rounds quickly: one grunt per burst, not per bullet
     if (this.player.hp <= 0) {
+      if (this.gameMode !== 'SOLO') this.deaths++;
       this.audio.playPlayerDeath();
       this.triggerGamepadRumble(320, 1.0, 0.7);
       this.state = 'GAMEOVER';
@@ -3956,6 +5008,9 @@ export class FpsGameEngine {
       this.clearScopeInput();
       if (document.pointerLockElement) {
         document.exitPointerLock();
+      }
+      if (this.gameMode !== 'SOLO' && this.peerSession.isConnected) {
+        this.sendPlayerStateNow();
       }
       this.emitHud();
       return;
@@ -4017,6 +5072,10 @@ export class FpsGameEngine {
 
   private readonly shotTargets: THREE.Object3D[] = [];
   private readonly shotHits: THREE.Intersection[] = [];
+  private readonly remoteEyePos = new THREE.Vector3();
+  private readonly shotMuzzle = new THREE.Vector3();
+  private readonly shotEnd = new THREE.Vector3();
+  private readonly coopTargets: THREE.Vector3[] = [];
   private readonly groundHitResult = {
     distance: 0,
     point: new THREE.Vector3(),
@@ -4089,6 +5148,10 @@ export class FpsGameEngine {
   }
 
   public restartGame(): void {
+    if (this.gameMode !== 'SOLO') {
+      this.rematchOnlineGame();
+      return;
+    }
     this.audio.init();
     this.resetMatch();
     this.audio.playPlayerSpawn(false);
@@ -4108,10 +5171,11 @@ export class FpsGameEngine {
     Enemy.resetSquad();
     this.deaths = 0;
     this.killFeed = [];
-    this.spawnProtection = 0;
+    this.spawnProtection = this.gameMode === 'PVP_1V1' ? 3 : 0;
     this.floatingDamages = [];
+    this.matchWinner = null;
 
-    this.player.reset(this.map);
+    this.placePlayerForInitialSpawn();
     this.weapon.reset();
     this.isRmbDown = false;
     this.isScopeToggled = false;
@@ -4122,11 +5186,20 @@ export class FpsGameEngine {
     this.kills = 0;
     this.headshots = 0;
     this.waveIntermissionTimer = 0;
+    this.waveBannerTimer = 0;
+    this.waveBannerText = null;
     this.damageFlash = 0;
     this.hitMarkerTimer = 0;
     this.lastAttackerPos = null;
+    this.playerStateSendAccum = 0;
+    this.enemyStateSendAccum = 0;
 
-    this.spawnWave(1);
+    if (this.gameMode === 'SOLO' || (this.gameMode === 'COOP_WAVES' && this.peerSession.role === 'host')) {
+      this.spawnWave(1);
+    } else if (this.gameMode === 'PVP_1V1') {
+      this.waveBannerText = `1V1 DUEL — FIRST TO ${this.targetKills}`;
+      this.waveBannerTimer = 2.6;
+    }
   }
 
   private isRmbDown = false;
@@ -4156,13 +5229,13 @@ export class FpsGameEngine {
   }
 
   public addTouchLook(dx: number, dy: number): void {
-    if (this.state !== 'PLAYING' || this.isModalActive) return;
+    if (this.state !== 'PLAYING' || this.isModalActive || this.matchWinner !== null) return;
     this.player.onTouchLook(dx, dy, this.weapon.adsBlend, this.camera.fov);
     this.weapon.onMouseMove(dx * 0.45, dy * 0.45);
   }
 
   public setTouchFire(firing: boolean): void {
-    if (this.state !== 'PLAYING' || this.isModalActive) {
+    if (this.state !== 'PLAYING' || this.isModalActive || this.matchWinner !== null) {
       this.isTouchFireDown = false;
       return;
     }
@@ -4174,7 +5247,7 @@ export class FpsGameEngine {
   }
 
   public toggleTouchAds(): void {
-    if (this.state !== 'PLAYING' || this.isModalActive) return;
+    if (this.state !== 'PLAYING' || this.isModalActive || this.matchWinner !== null) return;
     this.isScopeToggled = !this.isScopeToggled;
     this.syncScopeState();
     this.emitHud();
@@ -4188,17 +5261,17 @@ export class FpsGameEngine {
   }
 
   public triggerTouchJump(): void {
-    if (this.state !== 'PLAYING' || this.isModalActive) return;
+    if (this.state !== 'PLAYING' || this.isModalActive || this.matchWinner !== null) return;
     this.touchJumpQueued = true;
   }
 
   public triggerTouchReload(): void {
-    if (this.state !== 'PLAYING' || this.isModalActive) return;
+    if (this.state !== 'PLAYING' || this.isModalActive || this.matchWinner !== null) return;
     this.weapon.startReload(this.audio);
   }
 
   public cycleTouchZoom(): void {
-    if (this.state !== 'PLAYING' || this.isModalActive) return;
+    if (this.state !== 'PLAYING' || this.isModalActive || this.matchWinner !== null) return;
     this.weapon.cycleScopeZoom();
     this.emitHud();
   }
@@ -4400,6 +5473,15 @@ export class FpsGameEngine {
         return;
       }
 
+      if (this.matchWinner !== null) {
+        this.gamepadMove.x = 0;
+        this.gamepadMove.z = 0;
+        this.gamepadMove.sprint = false;
+        this.gamepadMove.jump = false;
+        this.isGamepadFireDown = false;
+        return;
+      }
+
       // 4. Left Stick Analog Movement (deadzone & curve already applied in GamepadManager)
       this.gamepadMove.x = pad.leftStick.x;
       this.gamepadMove.z = pad.leftStick.y;
@@ -4560,7 +5642,7 @@ export class FpsGameEngine {
   };
 
   private onWheel = (e: WheelEvent): void => {
-    if (this.state !== 'PLAYING' || !this.weapon.isAds) return;
+    if (this.state !== 'PLAYING' || this.matchWinner !== null || !this.weapon.isAds) return;
     if (Math.abs(e.deltaY) < 1) return;
     e.preventDefault();
     // Scroll up zooms in (+1), scroll down zooms out (-1)
@@ -4594,6 +5676,12 @@ export class FpsGameEngine {
     }
 
     if (this.state === 'PLAYING') {
+      if (e.code === 'Escape') {
+        this.audio.playUiSound('back');
+        this.pauseGame();
+        return;
+      }
+      if (this.matchWinner !== null) return;
       if (e.code === 'KeyR') {
         this.weapon.startReload(this.audio);
       } else if (e.code === 'KeyF') {
@@ -4608,9 +5696,6 @@ export class FpsGameEngine {
       } else if ((e.code === 'ShiftLeft' || e.code === 'ShiftRight') && this.isScopeToggled) {
         this.isScopeToggled = false;
         this.syncScopeState();
-      } else if (e.code === 'Escape') {
-        this.audio.playUiSound('back');
-        this.pauseGame();
       }
     }
   };
@@ -4656,7 +5741,7 @@ export class FpsGameEngine {
   };
 
   private onPointerLockChange = (): void => {
-    if (!document.pointerLockElement && this.state === 'PLAYING') {
+    if (!document.pointerLockElement && this.state === 'PLAYING' && this.matchWinner === null) {
       if (this.isModalActive) return;
       // Gamepad and touch players don't use pointer lock.
       if (this.lastInputDevice !== 'mouse') return;
@@ -4671,7 +5756,7 @@ export class FpsGameEngine {
       this.lastInputDevice = 'mouse';
       if (wasTouch) this.emitHud();
     }
-    if (this.state !== 'PLAYING' || this.lastInputDevice === 'touch') return;
+    if (this.state !== 'PLAYING' || this.matchWinner !== null || this.lastInputDevice === 'touch') return;
     if (
       document.pointerLockElement === this.renderer.domElement ||
       this.isMouseDown ||
@@ -4683,7 +5768,7 @@ export class FpsGameEngine {
   };
 
   private onMouseDown = (e: MouseEvent): void => {
-    if (this.state !== 'PLAYING' || this.isModalActive) return;
+    if (this.state !== 'PLAYING' || this.isModalActive || this.matchWinner !== null) return;
     if (this.isSyntheticMouseEvent(e) || this.lastInputDevice === 'touch') return;
     if (document.pointerLockElement !== this.renderer.domElement) {
       this.requestPointerLock();
@@ -4810,6 +5895,70 @@ export class FpsGameEngine {
     tick();
   }
 
+  private static readonly noop = (): void => {};
+
+  private handleCoopEnemyHit(dmg: number, enemyPos: THREE.Vector3, role?: string): void {
+    const hostAlive = this.state !== 'GAMEOVER';
+    const guestAlive = Boolean(this.remotePlayer && this.remotePlayer.alive);
+
+    if (!hostAlive && !guestAlive) return;
+    if (hostAlive && !guestAlive) {
+      this.onEnemyHitPlayer(dmg, enemyPos, role);
+      return;
+    }
+    if (!hostAlive && guestAlive && this.remotePlayer) {
+      if (this.peerSpawnProtection <= 0 && this.peerSession.isConnected) {
+        this.peerSession.sendEvent({
+          kind: 'playerHit',
+          damage: dmg,
+          isHeadshot: false,
+          attackerX: enemyPos.x,
+          attackerY: enemyPos.y,
+          attackerZ: enemyPos.z,
+          killerRole: role,
+        });
+      }
+      return;
+    }
+
+    if (this.remotePlayer) {
+      const hdx = this.player.position.x - enemyPos.x;
+      const hdz = this.player.position.z - enemyPos.z;
+      const gdx = this.remotePlayer.group.position.x - enemyPos.x;
+      const gdz = this.remotePlayer.group.position.z - enemyPos.z;
+      if (hdx * hdx + hdz * hdz <= gdx * gdx + gdz * gdz) {
+        this.onEnemyHitPlayer(dmg, enemyPos, role);
+      } else if (this.peerSpawnProtection <= 0 && this.peerSession.isConnected) {
+        this.peerSession.sendEvent({
+          kind: 'playerHit',
+          damage: dmg,
+          isHeadshot: false,
+          attackerX: enemyPos.x,
+          attackerY: enemyPos.y,
+          attackerZ: enemyPos.z,
+          killerRole: role,
+        });
+      }
+    }
+  }
+
+  private handleHostEnemyShot(enemy: Enemy, from: THREE.Vector3, to: THREE.Vector3): void {
+    this.onEnemyShot(from, to, false);
+    if (this.peerSession.isConnected) {
+      this.peerSession.sendEvent({
+        kind: 'shotFired',
+        fromX: from.x,
+        fromY: from.y,
+        fromZ: from.z,
+        toX: to.x,
+        toY: to.y,
+        toZ: to.z,
+        source: 'enemy',
+        enemyId: enemy.id,
+      });
+    }
+  }
+
   private update(dt: number): void {
     if (!this.map || this.isGenerating) return;
 
@@ -4838,11 +5987,10 @@ export class FpsGameEngine {
       return;
     }
 
-    this.weapon.group.visible = true;
-    this.viewmodelCamera.position.copy(this.camera.position);
-    this.viewmodelCamera.quaternion.copy(this.camera.quaternion);
-
-    if (this.state !== 'PLAYING') {
+    if (this.gameMode === 'SOLO' && this.state !== 'PLAYING') {
+      this.weapon.group.visible = true;
+      this.viewmodelCamera.position.copy(this.camera.position);
+      this.viewmodelCamera.quaternion.copy(this.camera.quaternion);
       this.audio.updateAmbience(
         dt,
         this.player.position.x,
@@ -4855,88 +6003,112 @@ export class FpsGameEngine {
       return;
     }
 
+    const canControlPlayer =
+      this.state === 'PLAYING' && !this.isModalActive && this.matchWinner === null;
+
+    this.weapon.group.visible = this.state !== 'GAMEOVER';
+
     // 1. Update Player, Weapon, Camera ADS FOV Zoom, Spatial Valley Ambience, and Map
-    this.combinedAnalogMove.x = THREE.MathUtils.clamp(this.gamepadMove.x + this.touchMove.x, -1, 1);
-    this.combinedAnalogMove.z = THREE.MathUtils.clamp(this.gamepadMove.z + this.touchMove.z, -1, 1);
-    this.combinedAnalogMove.sprint = this.gamepadMove.sprint || this.touchMove.sprint;
-    this.combinedAnalogMove.jump = this.gamepadMove.jump || this.touchJumpQueued;
-    this.touchJumpQueued = false;
+    if (canControlPlayer) {
+      this.combinedAnalogMove.x = THREE.MathUtils.clamp(this.gamepadMove.x + this.touchMove.x, -1, 1);
+      this.combinedAnalogMove.z = THREE.MathUtils.clamp(this.gamepadMove.z + this.touchMove.z, -1, 1);
+      this.combinedAnalogMove.sprint = this.gamepadMove.sprint || this.touchMove.sprint;
+      this.combinedAnalogMove.jump = this.gamepadMove.jump || this.touchJumpQueued;
+      this.touchJumpQueued = false;
 
-    this.player.update(
-      dt,
-      this.keys,
-      this.map,
-      this.camera,
-      this.audio,
-      (rx, rz) => {
-        this.spawnWaterRipple(rx, rz, 1.85);
-      },
-      this.weapon.adsBlend,
-      this.combinedAnalogMove,
-      () => {
-        this.triggerGamepadRumble(65, 0.5, 0.35);
-      }
-    );
-    this.audio.updateAmbience(
-      dt,
-      this.player.position.x,
-      this.player.position.y - this.player.eyeHeight,
-      this.player.position.z,
-      this.player.yaw,
-      this.map,
-      true
-    );
-    this.weapon.update(
-      dt,
-      this.player.isMoving,
-      this.player.isSprinting,
-      this.player.isGrounded
-    );
-
-    if (this.aimAssist) {
-      const maxPitch = Math.PI / 2 - 0.08;
-      if (this.adsSnapTimer > 0 && this.weapon.isAds) {
-        const snapTarget = this.findAimAssistTarget(0.965);
-        if (snapTarget) {
-          const factor = Math.min(1, 14 * dt);
-          this.player.yaw += snapTarget.yawDiff * factor;
-          this.player.pitch = THREE.MathUtils.clamp(
-            this.player.pitch + snapTarget.pitchDiff * factor,
-            -maxPitch,
-            maxPitch
-          );
+      this.player.update(
+        dt,
+        this.keys,
+        this.map,
+        this.camera,
+        this.audio,
+        (rx, rz) => {
+          this.spawnWaterRipple(rx, rz, 1.85);
+        },
+        this.weapon.adsBlend,
+        this.combinedAnalogMove,
+        () => {
+          this.triggerGamepadRumble(65, 0.5, 0.35);
         }
-        this.adsSnapTimer = Math.max(0, this.adsSnapTimer - dt);
-      } else if (this.weapon.isAds || this.isMouseDown || this.isGamepadFireDown || this.isTouchFireDown) {
-        const trackTarget = this.findAimAssistTarget(this.weapon.isAds ? 0.995 : 0.99);
-        if (trackTarget) {
-          this.player.yaw += trackTarget.yawDiff * Math.min(1, 1.15 * dt);
-          this.player.pitch = THREE.MathUtils.clamp(
-            this.player.pitch + trackTarget.pitchDiff * Math.min(1, 0.95 * dt),
-            -maxPitch,
-            maxPitch
-          );
+      );
+      this.audio.updateAmbience(
+        dt,
+        this.player.position.x,
+        this.player.position.y - this.player.eyeHeight,
+        this.player.position.z,
+        this.player.yaw,
+        this.map,
+        true
+      );
+      this.weapon.update(
+        dt,
+        this.player.isMoving,
+        this.player.isSprinting,
+        this.player.isGrounded
+      );
+
+      if (this.aimAssist) {
+        const maxPitch = Math.PI / 2 - 0.08;
+        if (this.adsSnapTimer > 0 && this.weapon.isAds) {
+          const snapTarget = this.findAimAssistTarget(0.965);
+          if (snapTarget) {
+            const factor = Math.min(1, 14 * dt);
+            this.player.yaw += snapTarget.yawDiff * factor;
+            this.player.pitch = THREE.MathUtils.clamp(
+              this.player.pitch + snapTarget.pitchDiff * factor,
+              -maxPitch,
+              maxPitch
+            );
+          }
+          this.adsSnapTimer = Math.max(0, this.adsSnapTimer - dt);
+        } else if (this.weapon.isAds || this.isMouseDown || this.isGamepadFireDown || this.isTouchFireDown) {
+          const trackTarget = this.findAimAssistTarget(this.weapon.isAds ? 0.995 : 0.99);
+          if (trackTarget) {
+            this.player.yaw += trackTarget.yawDiff * Math.min(1, 1.15 * dt);
+            this.player.pitch = THREE.MathUtils.clamp(
+              this.player.pitch + trackTarget.pitchDiff * Math.min(1, 0.95 * dt),
+              -maxPitch,
+              maxPitch
+            );
+          }
         }
       }
+
+      // Optical variable magnification zoom when scoping through the ACR EOTech sight (2.0x / 3.0x / 4.0x)
+      const baseHalfTan = Math.tan(THREE.MathUtils.degToRad(this.baseFov * 0.5));
+      const scopedWorldFov = THREE.MathUtils.radToDeg(
+        2 * Math.atan(baseHalfTan / this.weapon.scopeZoom)
+      );
+      const targetFov = THREE.MathUtils.lerp(this.baseFov, scopedWorldFov, this.weapon.adsBlend);
+      if (Math.abs(this.camera.fov - targetFov) > 0.01) {
+        this.camera.fov = targetFov;
+        this.camera.updateProjectionMatrix();
+      }
+
+      const scopedVmFov = THREE.MathUtils.lerp(40, 35, (this.weapon.scopeZoom - 2) / 2);
+      const vmTargetFov = THREE.MathUtils.lerp(54, scopedVmFov, this.weapon.adsBlend);
+      if (Math.abs(this.viewmodelCamera.fov - vmTargetFov) > 0.01) {
+        this.viewmodelCamera.fov = vmTargetFov;
+        this.viewmodelCamera.updateProjectionMatrix();
+      }
+
+      if (this.isMouseDown || this.isGamepadFireDown || this.isTouchFireDown) {
+        this.handleShooting();
+      }
+    } else {
+      this.touchJumpQueued = false;
+      this.audio.updateAmbience(
+        dt,
+        this.player.position.x,
+        this.player.position.y - this.player.eyeHeight,
+        this.player.position.z,
+        this.player.yaw,
+        this.map,
+        this.state === 'PLAYING'
+      );
+      this.weapon.update(dt, false, false, true);
     }
 
-    // Optical variable magnification zoom when scoping through the ACR EOTech sight (2.0x / 3.0x / 4.0x)
-    const baseHalfTan = Math.tan(THREE.MathUtils.degToRad(this.baseFov * 0.5));
-    const scopedWorldFov = THREE.MathUtils.radToDeg(
-      2 * Math.atan(baseHalfTan / this.weapon.scopeZoom)
-    );
-    const targetFov = THREE.MathUtils.lerp(this.baseFov, scopedWorldFov, this.weapon.adsBlend);
-    if (Math.abs(this.camera.fov - targetFov) > 0.01) {
-      this.camera.fov = targetFov;
-      this.camera.updateProjectionMatrix();
-    }
-
-    const scopedVmFov = THREE.MathUtils.lerp(40, 35, (this.weapon.scopeZoom - 2) / 2);
-    const vmTargetFov = THREE.MathUtils.lerp(54, scopedVmFov, this.weapon.adsBlend);
-    if (Math.abs(this.viewmodelCamera.fov - vmTargetFov) > 0.01) {
-      this.viewmodelCamera.fov = vmTargetFov;
-      this.viewmodelCamera.updateProjectionMatrix();
-    }
     this.viewmodelCamera.position.copy(this.camera.position);
     this.viewmodelCamera.quaternion.copy(this.camera.quaternion);
 
@@ -4954,47 +6126,107 @@ export class FpsGameEngine {
     this.vmDirLight.target.position.copy(this.dirLight.target.position);
     this.vmDirLight.target.updateMatrixWorld();
 
-    if (this.isMouseDown || this.isGamepadFireDown || this.isTouchFireDown) {
-      this.handleShooting();
-    }
+    // Update RemotePlayer avatar interpolation at full render framerate
+    this.remotePlayer?.update(dt);
 
     // 2. Update Enemies, Distance Culling & Wave Progression
     const maxEnemyDrawDist = CONFIG.QUALITY[this.quality].vegDrawDist + 10;
     let aliveCount = 0;
-    for (let i = this.enemies.length - 1; i >= 0; i--) {
-      const e = this.enemies[i];
-      e.update(dt, this.player.position, this.map, this.enemies, this.onEnemyHitPlayer, this.onEnemyShot);
 
-      if (e.state === 'DEAD') {
-        e.dispose(this.scene);
-        this.enemies.splice(i, 1);
-      } else if (e.state === 'CHASING') {
-        const dEnemy = Math.hypot(
-          e.group.position.x - this.player.position.x,
-          e.group.position.z - this.player.position.z
-        );
-        e.group.visible = dEnemy <= maxEnemyDrawDist;
-        aliveCount++;
+    if (this.gameMode === 'COOP_WAVES') {
+      this.coopTargets.length = 0;
+      if (this.state !== 'GAMEOVER') {
+        this.coopTargets.push(this.player.position);
+      }
+      if (this.remotePlayer && this.remotePlayer.alive) {
+        this.coopTargets.push(this.remotePlayer.getWorldPosition(this.remoteEyePos));
       }
     }
 
-    if (aliveCount === 0 && this.enemies.length === 0) {
-      if (this.waveIntermissionTimer === 0) {
-        this.waveIntermissionTimer = 3.5;
-        this.score += 250;
-        this.waveBannerText = `WAVE ${this.wave} CLEARED — NEXT WAVE IN 3s`;
-        this.waveBannerTimer = 3.2;
-      } else {
-        this.waveIntermissionTimer -= dt;
-        if (this.waveIntermissionTimer <= 0) {
-          this.waveIntermissionTimer = 0;
-          this.spawnWave(this.wave + 1);
+    if (this.gameMode !== 'PVP_1V1') {
+      const isHostCoop = this.gameMode === 'COOP_WAVES' && this.peerSession.role === 'host';
+      const isGuestCoop = this.gameMode === 'COOP_WAVES' && this.peerSession.role === 'guest';
+
+      for (let i = this.enemies.length - 1; i >= 0; i--) {
+        const e = this.enemies[i];
+        if (isGuestCoop) {
+          e.isPuppet = true;
+          e.update(dt, this.coopTargets, this.map, this.enemies, FpsGameEngine.noop);
+        } else if (isHostCoop) {
+          e.update(
+            dt,
+            this.coopTargets,
+            this.map,
+            this.enemies,
+            (dmg, pos, role) => this.handleCoopEnemyHit(dmg, pos, role),
+            (from, to) => this.handleHostEnemyShot(e, from, to)
+          );
+        } else {
+          e.update(
+            dt,
+            this.player.position,
+            this.map,
+            this.enemies,
+            this.onEnemyHitPlayer,
+            this.onEnemyShot
+          );
+        }
+
+        if (e.state === 'DEAD') {
+          e.dispose(this.scene);
+          this.enemies.splice(i, 1);
+        } else if (e.state === 'CHASING') {
+          const dEnemy = Math.hypot(
+            e.group.position.x - this.player.position.x,
+            e.group.position.z - this.player.position.z
+          );
+          e.group.visible = dEnemy <= maxEnemyDrawDist;
+          aliveCount++;
+        }
+      }
+
+      const canManageWaves =
+        this.gameMode === 'SOLO' || (this.gameMode === 'COOP_WAVES' && this.peerSession.role === 'host');
+      if (canManageWaves && aliveCount === 0 && this.enemies.length === 0) {
+        if (this.waveIntermissionTimer === 0) {
+          this.waveIntermissionTimer = 3.5;
+          this.score += 250;
+          this.waveBannerText = `WAVE ${this.wave} CLEARED — NEXT WAVE IN 3s`;
+          this.waveBannerTimer = 3.2;
+          if (isHostCoop && this.peerSession.isConnected) {
+            this.peerSession.sendEvent({
+              kind: 'waveBanner',
+              wave: this.wave,
+              bannerText: this.waveBannerText,
+            });
+          }
+        } else {
+          this.waveIntermissionTimer -= dt;
+          if (this.waveIntermissionTimer <= 0) {
+            this.waveIntermissionTimer = 0;
+            this.spawnWave(this.wave + 1);
+          }
         }
       }
     }
 
     // 3. Update Pickups & Object Pools
-    this.pickupManager.update(dt, this.player, this.weapon, this.audio);
+    if (this.gameMode === 'SOLO') {
+      this.pickupManager.update(dt, this.player, this.weapon, this.audio);
+    } else if (this.peerSession.role === 'host') {
+      const pickupChanged = this.pickupManager.update(dt, this.player, this.weapon, this.audio, {
+        canPickUp: this.state !== 'GAMEOVER' && this.matchWinner === null,
+      });
+      if (pickupChanged) this.sendPickupSyncNow();
+    } else {
+      this.pickupManager.update(dt, this.player, this.weapon, this.audio, {
+        canPickUp: this.state !== 'GAMEOVER' && this.matchWinner === null,
+        isGuest: true,
+        onGuestClaim: (pickupId, type) => {
+          this.peerSession.sendEvent({ kind: 'pickupClaim', pickupId, type });
+        },
+      });
+    }
     this.updatePools(dt);
 
     // 4. Decay HUD timers
@@ -5009,6 +6241,22 @@ export class FpsGameEngine {
     if (this.waveBannerTimer > 0) {
       this.waveBannerTimer = Math.max(0, this.waveBannerTimer - dt);
       if (this.waveBannerTimer <= 0) this.waveBannerText = null;
+    }
+
+    // 5. Network state broadcasts (~25 Hz player state, ~20 Hz enemy state)
+    if (this.gameMode !== 'SOLO' && this.peerSession.isConnected) {
+      this.playerStateSendAccum += dt;
+      if (this.playerStateSendAccum >= 0.04) {
+        this.playerStateSendAccum %= 0.04;
+        this.sendPlayerStateNow();
+      }
+      if (this.gameMode === 'COOP_WAVES' && this.peerSession.role === 'host') {
+        this.enemyStateSendAccum += dt;
+        if (this.enemyStateSendAccum >= 0.05) {
+          this.enemyStateSendAccum %= 0.05;
+          this.sendEnemyStateNow();
+        }
+      }
     }
 
     // The HUD is a React tree: re-rendering it every frame (60–144 Hz) costs
@@ -5052,15 +6300,29 @@ export class FpsGameEngine {
 
     const radarBlips: RadarBlip[] = [];
     let enemiesRemaining = 0;
-    for (const e of this.enemies) {
-      if (e.state === 'CHASING') {
-        enemiesRemaining++;
-        radarBlips.push({
-          x: e.group.position.x,
-          z: e.group.position.z,
-          type: 'enemy',
-        });
+    if (this.gameMode !== 'PVP_1V1') {
+      for (const e of this.enemies) {
+        if (e.state === 'CHASING') {
+          enemiesRemaining++;
+          radarBlips.push({
+            x: e.group.position.x,
+            z: e.group.position.z,
+            type: 'enemy',
+          });
+        }
       }
+    }
+    if (
+      this.gameMode === 'COOP_WAVES' &&
+      this.peerSession.isConnected &&
+      this.remotePlayer &&
+      this.remotePlayer.alive
+    ) {
+      radarBlips.push({
+        x: this.remotePlayer.group.position.x,
+        z: this.remotePlayer.group.position.z,
+        type: 'ally',
+      });
     }
     for (const p of this.pickupManager.pickups) {
       if (!p.active) continue;
@@ -5091,6 +6353,20 @@ export class FpsGameEngine {
     const assetFrac = this.assetsTotal > 0 ? this.assetsLoaded / this.assetsTotal : 1;
     this.onHudUpdate({
       state: this.state,
+      gameMode: this.gameMode,
+      netRole: this.peerSession.role,
+      netStatus: this.peerSession.status,
+      netError: this.peerSession.errorMessage,
+      roomCode: this.peerSession.roomCode,
+      pingMs: this.peerSession.pingMs,
+      peerConnected: this.peerSession.isConnected,
+      peerHp: this.peerHp,
+      peerAlive: this.peerAlive,
+      peerKills: this.peerKills,
+      peerDeaths: this.peerDeaths,
+      peerScore: this.peerScore,
+      targetKills: this.targetKills,
+      matchWinner: this.matchWinner,
       isLoading: this.isLoadingScreen(),
       loadProgress: Math.min(1, (this.generationProgress / 100) * 0.3 + assetFrac * 0.7),
       loadDetail: this.isGenerating
@@ -5147,6 +6423,14 @@ export class FpsGameEngine {
 
   public dispose(): void {
     this.isDisposed = true;
+    this.rejectHelloWaiter(new Error('Engine disposed.'));
+    this.unsubPeerStatus?.();
+    this.unsubPeerStatus = null;
+    this.peerSession.dispose();
+    if (this.remotePlayer) {
+      this.remotePlayer.dispose(this.scene);
+      this.remotePlayer = null;
+    }
     cancelAnimationFrame(this.frameId);
     clearTimeout(this.frameId);
 

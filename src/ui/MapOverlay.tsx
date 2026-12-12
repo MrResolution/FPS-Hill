@@ -82,6 +82,18 @@ export function MapOverlay({ hud, onClose }: { hud: HudSnapshot; onClose?: () =>
         ctx.arc(x, y, 5, 0, Math.PI * 2);
         ctx.fill();
         ctx.stroke();
+      } else if (b.type === 'ally') {
+        ctx.fillStyle = '#22d3ee';
+        ctx.strokeStyle = 'rgba(0,0,0,0.85)';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(x, y - 6);
+        ctx.lineTo(x + 6, y);
+        ctx.lineTo(x, y + 6);
+        ctx.lineTo(x - 6, y);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
       } else {
         ctx.fillStyle = b.type === 'health' ? '#34d399' : '#f2b33d';
         ctx.fillRect(x - 4.5, y - 4.5, 9, 9);
@@ -179,6 +191,9 @@ export function MapOverlay({ hud, onClose }: { hud: HudSnapshot; onClose?: () =>
           </div>
           <div className="mt-5 space-y-2 text-sm text-white/80">
             <Legend swatch={<span className="w-3 h-3 rounded-full bg-red-500 inline-block" />} label="Hostile contact" />
+            {hud.gameMode === 'COOP_WAVES' && (
+              <Legend swatch={<span className="w-3 h-3 rotate-45 bg-[#22d3ee] inline-block" />} label="Ally" />
+            )}
             <Legend swatch={<span className="w-3 h-3 bg-[#34d399] inline-block" />} label="Health" />
             <Legend swatch={<span className="w-3 h-3 bg-[#f2b33d] inline-block" />} label="Ammunition" />
             <Legend swatch={<span className="w-3 h-3 rotate-45 bg-[#f2b33d] inline-block" />} label="Landmark" />

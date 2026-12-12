@@ -31,8 +31,27 @@ const ENEMY_SIGHT_RANGE = 60;
 const MAG_SIZE = 24;
 const RELOAD_TIME = 2.3;
 
-type AIState = 'ADVANCE' | 'ENGAGE' | 'COVER' | 'RELOAD' | 'SEARCH';
+export type AIState = 'ADVANCE' | 'ENGAGE' | 'COVER' | 'RELOAD' | 'SEARCH';
+export type EnemyAIState = AIState;
+export type EnemyLifecycleState = 'CHASING' | 'DYING' | 'DEAD';
 export type EnemyRole = 'rifleman' | 'assault' | 'flanker';
+
+export interface EnemyNetworkSnapshot {
+  id: number;
+  role: EnemyRole;
+  skill: number;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  hp: number;
+  maxHp: number;
+  state: EnemyLifecycleState;
+  aiState: EnemyAIState;
+  crouchAmt: number;
+  aimWanted: boolean;
+  reloadProgress: number;
+}
 
 /**
  * Squad roles. Riflemen hold mid range, assaulters push close, flankers swing
@@ -67,26 +86,37 @@ const _losHits: THREE.Intersection[] = [];
 // ============================================================================
 // 1. PROCEDURAL FABRIC TEXTURES (shared)
 // ============================================================================
-interface OperatorTextures {
+export interface OperatorTextures {
   camoTex: THREE.CanvasTexture;
   corduraTex: THREE.CanvasTexture;
   helmetTex: THREE.CanvasTexture;
 }
 
-let _operatorTextures: OperatorTextures | null = null;
+export interface OperatorTextureConfig {
+  camoBase: string;
+  camoPalette: readonly string[];
+  corduraRgb: readonly [number, number, number];
+  helmetRgb: readonly [number, number, number];
+}
 
-function getOperatorTextures(): OperatorTextures {
-  if (_operatorTextures) return _operatorTextures;
-  // 1. Procedural Woodland Multi-Cam Ripstop Fabric Texture (256x256)
+const DEFAULT_TEXTURE_CONFIG: OperatorTextureConfig = {
+  camoBase: '#4c5344',
+  camoPalette: ['#383f32', '#615946', '#2b2e27', '#736c56', '#3f4a38'],
+  corduraRgb: [54, 51, 44],
+  helmetRgb: [45, 50, 43],
+};
+
+function buildOperatorTextures(cfg: OperatorTextureConfig): OperatorTextures {
+  // 1. Procedural Multi-Cam Ripstop Fabric Texture (256x256)
   const camoCanvas = document.createElement('canvas');
   camoCanvas.width = 256;
   camoCanvas.height = 256;
   const cCtx = camoCanvas.getContext('2d')!;
-  cCtx.fillStyle = '#4c5344';
+  cCtx.fillStyle = cfg.camoBase;
   cCtx.fillRect(0, 0, 256, 256);
 
-  // Layered organic multi-cam blotches (coyote tan, dark olive, charcoal bark, sage)
-  const palette = ['#383f32', '#615946', '#2b2e27', '#736c56', '#3f4a38'];
+  // Layered organic multi-cam blotches
+  const palette = cfg.camoPalette;
   let seed = 918273;
   const nextRand = () => {
     seed = (seed * 1664525 + 1013904223) >>> 0;
@@ -133,22 +163,23 @@ function getOperatorTextures(): OperatorTextures {
   corduraCanvas.width = 256;
   corduraCanvas.height = 256;
   const vCtx = corduraCanvas.getContext('2d')!;
-  vCtx.fillStyle = '#36332c';
+  const [cr, cg, cb] = cfg.corduraRgb;
+  vCtx.fillStyle = `rgb(${cr}, ${cg}, ${cb})`;
   vCtx.fillRect(0, 0, 256, 256);
   for (let y = 0; y < 256; y += 2) {
     for (let x = 0; x < 256; x += 2) {
       const n = Math.floor((nextRand() - 0.5) * 18);
-      vCtx.fillStyle = `rgb(${54 + n}, ${51 + n}, ${44 + n})`;
+      vCtx.fillStyle = `rgb(${cr + n}, ${cg + n}, ${cb + n})`;
       vCtx.fillRect(x, y, 2, 2);
     }
   }
   // Horizontal PALS/MOLLE webbing straps & bar-tack stitching
   for (let row = 16; row < 256; row += 32) {
-    vCtx.fillStyle = 'rgba(28, 26, 22, 0.55)';
+    vCtx.fillStyle = 'rgba(20, 22, 26, 0.55)';
     vCtx.fillRect(0, row, 256, 12);
-    vCtx.fillStyle = 'rgba(85, 79, 66, 0.35)';
+    vCtx.fillStyle = 'rgba(90, 96, 108, 0.32)';
     vCtx.fillRect(0, row + 1, 256, 2);
-    vCtx.fillStyle = 'rgba(18, 16, 13, 0.7)';
+    vCtx.fillStyle = 'rgba(14, 16, 18, 0.7)';
     for (let col = 12; col < 256; col += 24) {
       vCtx.fillRect(col, row - 1, 3, 14);
     }
@@ -163,13 +194,14 @@ function getOperatorTextures(): OperatorTextures {
   helmCanvas.width = 128;
   helmCanvas.height = 128;
   const hCtx = helmCanvas.getContext('2d')!;
-  hCtx.fillStyle = '#2d322b';
+  const [hr, hg, hb] = cfg.helmetRgb;
+  hCtx.fillStyle = `rgb(${hr}, ${hg}, ${hb})`;
   hCtx.fillRect(0, 0, 128, 128);
   for (let y = 0; y < 128; y += 2) {
     for (let x = 0; x < 128; x += 2) {
       const diag = ((x + y) >> 1) & 1;
-      const v = diag ? 49 : 41;
-      hCtx.fillStyle = `rgb(${v}, ${v + 4}, ${v - 2})`;
+      const d = diag ? 4 : -4;
+      hCtx.fillStyle = `rgb(${hr + d}, ${hg + d}, ${hb + d})`;
       hCtx.fillRect(x, y, 2, 2);
     }
   }
@@ -179,36 +211,144 @@ function getOperatorTextures(): OperatorTextures {
   helmetTex.wrapT = THREE.RepeatWrapping;
   helmetTex.repeat.set(3, 3);
 
-    _operatorTextures = { camoTex, corduraTex, helmetTex };
-  return _operatorTextures;
+  return { camoTex, corduraTex, helmetTex };
+}
+
+let _operatorTextures: OperatorTextures | null = null;
+const _paletteTextures = new Map<string, OperatorTextures>();
+
+export function getOperatorTextures(cfg?: OperatorTextureConfig): OperatorTextures {
+  if (!cfg) {
+    if (!_operatorTextures) _operatorTextures = buildOperatorTextures(DEFAULT_TEXTURE_CONFIG);
+    return _operatorTextures;
+  }
+  const key = JSON.stringify(cfg);
+  let tex = _paletteTextures.get(key);
+  if (!tex) {
+    tex = buildOperatorTextures(cfg);
+    _paletteTextures.set(key, tex);
+  }
+  return tex;
 }
 
 // ============================================================================
 // 2. MATERIALS & COLOURS
 // ============================================================================
-type MatKind = 'cloth' | 'gear' | 'hard' | 'metal' | 'glow';
-const MAT_KINDS: MatKind[] = ['cloth', 'gear', 'hard', 'metal', 'glow'];
+export type MatKind = 'cloth' | 'gear' | 'hard' | 'metal' | 'glow';
+export const MAT_KINDS: readonly MatKind[] = ['cloth', 'gear', 'hard', 'metal', 'glow'];
+
+export interface OperatorMaterialOriginal {
+  mat: THREE.MeshStandardMaterial;
+  color: number;
+  emissive: number;
+  intensity: number;
+}
+
+export interface OperatorMaterialPalette {
+  textures?: OperatorTextureConfig;
+  clothColor?: number;
+  gearColor?: number;
+  hardColor?: number;
+  metalColor?: number;
+  glowColor?: number;
+  glowEmissive?: number;
+  glowIntensity?: number;
+}
 
 let _baseMaterials: Record<MatKind, THREE.MeshStandardMaterial> | null = null;
+const _paletteBaseMaterials = new Map<string, Record<MatKind, THREE.MeshStandardMaterial>>();
 
-function getBaseMaterials(): Record<MatKind, THREE.MeshStandardMaterial> {
-  if (_baseMaterials) return _baseMaterials;
-  const tex = getOperatorTextures();
-  _baseMaterials = {
+function createBaseMaterialSet(palette?: OperatorMaterialPalette): Record<MatKind, THREE.MeshStandardMaterial> {
+  const tex = getOperatorTextures(palette?.textures);
+  return {
     // Per-part tint comes from vertex colours, multiplied over the fabric maps.
-    cloth: new THREE.MeshStandardMaterial({ map: tex.camoTex, vertexColors: true, roughness: 0.88, metalness: 0.03 }),
-    gear: new THREE.MeshStandardMaterial({ map: tex.corduraTex, vertexColors: true, roughness: 0.8, metalness: 0.05 }),
-    hard: new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.56, metalness: 0.16 }),
-    metal: new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.36, metalness: 0.78 }),
+    cloth: new THREE.MeshStandardMaterial({
+      map: tex.camoTex,
+      color: palette?.clothColor ?? 0xffffff,
+      vertexColors: true,
+      roughness: 0.88,
+      metalness: 0.03,
+    }),
+    gear: new THREE.MeshStandardMaterial({
+      map: tex.corduraTex,
+      color: palette?.gearColor ?? 0xffffff,
+      vertexColors: true,
+      roughness: 0.8,
+      metalness: 0.05,
+    }),
+    hard: new THREE.MeshStandardMaterial({
+      color: palette?.hardColor ?? 0xffffff,
+      vertexColors: true,
+      roughness: 0.56,
+      metalness: 0.16,
+    }),
+    metal: new THREE.MeshStandardMaterial({
+      color: palette?.metalColor ?? 0xffffff,
+      vertexColors: true,
+      roughness: 0.36,
+      metalness: 0.78,
+    }),
     glow: new THREE.MeshStandardMaterial({
-      color: 0x1a0505,
-      emissive: 0xd41a10,
-      emissiveIntensity: 0.9,
+      color: palette?.glowColor ?? 0x1a0505,
+      emissive: palette?.glowEmissive ?? 0xd41a10,
+      emissiveIntensity: palette?.glowIntensity ?? 0.9,
       roughness: 0.2,
       metalness: 0.3,
     }),
   };
-  return _baseMaterials;
+}
+
+export function getBaseMaterials(palette?: OperatorMaterialPalette): Record<MatKind, THREE.MeshStandardMaterial> {
+  if (!palette) {
+    if (!_baseMaterials) _baseMaterials = createBaseMaterialSet();
+    return _baseMaterials;
+  }
+  const key = JSON.stringify(palette);
+  let mats = _paletteBaseMaterials.get(key);
+  if (!mats) {
+    mats = createBaseMaterialSet(palette);
+    _paletteBaseMaterials.set(key, mats);
+  }
+  return mats;
+}
+
+export function createOperatorMaterialInstance(palette?: OperatorMaterialPalette): {
+  materials: Record<MatKind, THREE.MeshStandardMaterial>;
+  matOriginals: OperatorMaterialOriginal[];
+} {
+  const base = getBaseMaterials(palette);
+  const materials = {} as Record<MatKind, THREE.MeshStandardMaterial>;
+  const matOriginals: OperatorMaterialOriginal[] = [];
+  for (const kind of MAT_KINDS) {
+    const m = base[kind].clone();
+    materials[kind] = m;
+    matOriginals.push({
+      mat: m,
+      color: m.color.getHex(),
+      emissive: m.emissive.getHex(),
+      intensity: m.emissiveIntensity,
+    });
+  }
+  return { materials, matOriginals };
+}
+
+export function setOperatorFlashColor(
+  matOriginals: readonly OperatorMaterialOriginal[],
+  flashing: boolean,
+  flashColor = 0xff3030,
+  flashEmissive = 0x990000
+): void {
+  for (const o of matOriginals) {
+    if (flashing) {
+      o.mat.color.setHex(flashColor);
+      o.mat.emissive.setHex(flashEmissive);
+      o.mat.emissiveIntensity = 0.85;
+    } else {
+      o.mat.color.setHex(o.color);
+      o.mat.emissive.setHex(o.emissive);
+      o.mat.emissiveIntensity = o.intensity;
+    }
+  }
 }
 
 /** Vertex-colour tints (sRGB hex). Cloth/gear tints multiply the fabric textures. */
@@ -234,33 +374,33 @@ const COL = {
 // ============================================================================
 // 3. SKELETON DIMENSIONS (metres)
 // ============================================================================
-const HIPS_REST_Y = 0.96;
-const HIP_JOINT = { x: 0.1, y: -0.07 };
-const THIGH_LEN = 0.4;
-const SHIN_LEN = 0.39;
-const ANKLE_TO_SOLE = 0.1;
-const SPINE_Y = 0.06;
-const CHEST_Y = 0.16;
-const NECK_Y = 0.4;
-const SHOULDER = { x: 0.205, y: 0.3, z: 0 };
-const UPPER_ARM_LEN = 0.29;
-const FOREARM_LEN = 0.27;
+export const HIPS_REST_Y = 0.96;
+export const HIP_JOINT = { x: 0.1, y: -0.07 };
+export const THIGH_LEN = 0.4;
+export const SHIN_LEN = 0.39;
+export const ANKLE_TO_SOLE = 0.1;
+export const SPINE_Y = 0.06;
+export const CHEST_Y = 0.16;
+export const NECK_Y = 0.4;
+export const SHOULDER = { x: 0.205, y: 0.3, z: 0 };
+export const UPPER_ARM_LEN = 0.29;
+export const FOREARM_LEN = 0.27;
 
 // Rifle-space points (origin = butt end of the stock, +Z toward the muzzle)
-const RIFLE_GRIP_WRIST = new THREE.Vector3(0, -0.105, 0.18); // right (trigger) wrist
-const RIFLE_FORE_WRIST = new THREE.Vector3(0.028, -0.098, 0.47); // left (support) wrist
-const RIFLE_MUZZLE = new THREE.Vector3(0, 0.02, 1.06);
-const RIFLE_MAG_WRIST = new THREE.Vector3(0.03, -0.2, 0.34); // support hand on the magazine (reload)
+export const RIFLE_GRIP_WRIST = new THREE.Vector3(0, -0.105, 0.18); // right (trigger) wrist
+export const RIFLE_FORE_WRIST = new THREE.Vector3(0.028, -0.098, 0.47); // left (support) wrist
+export const RIFLE_MUZZLE = new THREE.Vector3(0, 0.02, 1.06);
+export const RIFLE_MAG_WRIST = new THREE.Vector3(0.03, -0.2, 0.34); // support hand on the magazine (reload)
 
 // Rifle carry positions in chest space
-const RIFLE_POS_LOW = new THREE.Vector3(-0.1, 0.2, 0.13);
-const RIFLE_POS_AIM = new THREE.Vector3(-0.118, 0.33, 0.07);
+export const RIFLE_POS_LOW = new THREE.Vector3(-0.1, 0.2, 0.13);
+export const RIFLE_POS_AIM = new THREE.Vector3(-0.118, 0.33, 0.07);
 
 // Elbow pole hints in chest space (where each elbow should point)
-const POLE_R = new THREE.Vector3(-0.55, -0.82, -0.12).normalize();
-const POLE_L = new THREE.Vector3(0.45, -0.88, 0.1).normalize();
+export const POLE_R = new THREE.Vector3(-0.55, -0.82, -0.12).normalize();
+export const POLE_L = new THREE.Vector3(0.45, -0.88, 0.1).normalize();
 
-type BoneName =
+export type BoneName =
   | 'hips'
   | 'spine'
   | 'chest'
@@ -279,12 +419,12 @@ type BoneName =
   | 'shinL'
   | 'footL';
 
-const HEAD_BONES: ReadonlySet<BoneName> = new Set<BoneName>(['head']);
+export const HEAD_BONES: ReadonlySet<BoneName> = new Set<BoneName>(['head']);
 
 // ============================================================================
 // 4. SHARED BLUEPRINT (built once, merged per bone & material)
 // ============================================================================
-type Blueprint = Map<BoneName, { geometry: THREE.BufferGeometry; mat: MatKind }[]>;
+export type Blueprint = Map<BoneName, { geometry: THREE.BufferGeometry; mat: MatKind }[]>;
 let _blueprint: Blueprint | null = null;
 
 type V3 = [number, number, number];
@@ -501,31 +641,193 @@ function buildBlueprint(): Blueprint {
   return blueprint;
 }
 
-function getBlueprint(): Blueprint {
+export function getBlueprint(): Blueprint {
   if (!_blueprint) _blueprint = buildBlueprint();
   return _blueprint;
+}
+
+export type OperatorBones = Record<BoneName, THREE.Group>;
+
+export interface OperatorRig {
+  bones: OperatorBones;
+  muzzleFlashMesh: THREE.Mesh;
+  deathContactBones: THREE.Object3D[];
+}
+
+/**
+ * Instantiates the shared 17-bone operator skeleton, attaches merged blueprint
+ * meshes with the supplied materials, and adds the muzzle flash mesh.
+ */
+export function createOperatorRig(
+  group: THREE.Group,
+  materials: Record<MatKind, THREE.MeshStandardMaterial>,
+  isSoftwareGl: boolean,
+  getUserData: (bone: BoneName) => Record<string, unknown>
+): OperatorRig {
+  const bones: OperatorBones = {
+    hips: new THREE.Group(),
+    spine: new THREE.Group(),
+    chest: new THREE.Group(),
+    head: new THREE.Group(),
+    rifle: new THREE.Group(),
+    uArmR: new THREE.Group(),
+    fArmR: new THREE.Group(),
+    handR: new THREE.Group(),
+    uArmL: new THREE.Group(),
+    fArmL: new THREE.Group(),
+    handL: new THREE.Group(),
+    thighR: new THREE.Group(),
+    shinR: new THREE.Group(),
+    footR: new THREE.Group(),
+    thighL: new THREE.Group(),
+    shinL: new THREE.Group(),
+    footL: new THREE.Group(),
+  };
+
+  group.add(bones.hips);
+  bones.hips.position.set(0, HIPS_REST_Y, 0);
+  bones.hips.add(bones.spine);
+  bones.spine.position.set(0, SPINE_Y, 0);
+  bones.spine.add(bones.chest);
+  bones.chest.position.set(0, CHEST_Y, 0);
+  bones.chest.add(bones.head);
+  bones.head.position.set(0, NECK_Y, 0);
+  bones.chest.add(bones.rifle);
+  bones.rifle.position.copy(RIFLE_POS_LOW);
+
+  const arm = (u: THREE.Group, f: THREE.Group, h: THREE.Group, sx: number): void => {
+    bones.chest.add(u);
+    u.position.set(sx * SHOULDER.x, SHOULDER.y, SHOULDER.z);
+    u.add(f);
+    f.position.set(0, -UPPER_ARM_LEN, 0);
+    f.add(h);
+    h.position.set(0, -FOREARM_LEN, 0);
+  };
+  arm(bones.uArmR, bones.fArmR, bones.handR, -1);
+  arm(bones.uArmL, bones.fArmL, bones.handL, 1);
+
+  const leg = (t: THREE.Group, s: THREE.Group, f: THREE.Group, sx: number): void => {
+    bones.hips.add(t);
+    t.position.set(sx * HIP_JOINT.x, HIP_JOINT.y, 0);
+    t.add(s);
+    s.position.set(0, -THIGH_LEN, 0);
+    s.add(f);
+    f.position.set(0, -SHIN_LEN, 0);
+  };
+  leg(bones.thighR, bones.shinR, bones.footR, -1);
+  leg(bones.thighL, bones.shinL, bones.footL, 1);
+
+  const castShadow = !isSoftwareGl;
+  for (const [bone, entries] of getBlueprint()) {
+    const userData = getUserData(bone);
+    for (const entry of entries) {
+      const mesh = new THREE.Mesh(entry.geometry, materials[entry.mat]);
+      mesh.castShadow = castShadow && entry.mat !== 'glow';
+      mesh.receiveShadow = castShadow;
+      mesh.userData = userData;
+      bones[bone].add(mesh);
+    }
+  }
+
+  const flashMat = new THREE.MeshBasicMaterial({ color: 0xffb703, transparent: true, opacity: 0.92 });
+  const muzzleFlashMesh = new THREE.Mesh(new THREE.OctahedronGeometry(0.09, 0), flashMat);
+  muzzleFlashMesh.scale.set(0.85, 0.85, 2.2);
+  muzzleFlashMesh.position.copy(RIFLE_MUZZLE);
+  muzzleFlashMesh.visible = false;
+  // Raycasting ignores `visible`, so the hidden flash would otherwise soak up
+  // shots aimed at the barrel tip and count them as environment hits.
+  muzzleFlashMesh.raycast = () => {};
+  bones.rifle.add(muzzleFlashMesh);
+
+  const deathContactBones: THREE.Object3D[] = [
+    bones.head,
+    bones.chest,
+    bones.hips,
+    bones.shinL,
+    bones.shinR,
+    bones.footL,
+    bones.footR,
+  ];
+
+  return { bones, muzzleFlashMesh, deathContactBones };
+}
+
+/**
+ * Analytic two-bone IK in chest space. The upper arm's local -Y points to the
+ * elbow and the forearm bends about local X toward +Z.
+ */
+export function solveOperatorArm(
+  rifle: THREE.Group,
+  upper: THREE.Group,
+  fore: THREE.Group,
+  hand: THREE.Group,
+  sx: number,
+  wristOnRifle: THREE.Vector3,
+  pole: THREE.Vector3
+): void {
+  const a = UPPER_ARM_LEN;
+  const b = FOREARM_LEN;
+  const S = _vA.set(sx * SHOULDER.x, SHOULDER.y, SHOULDER.z);
+  const T = _vB.copy(wristOnRifle).applyMatrix4(rifle.matrix); // wrist target, chest space
+
+  const d = _vC.subVectors(T, S);
+  let dist = d.length();
+  if (dist < 1e-5) return;
+  d.divideScalar(dist);
+  dist = THREE.MathUtils.clamp(dist, Math.abs(a - b) + 0.02, a + b - 0.002);
+  T.copy(S).addScaledVector(d, dist); // reachable target
+
+  const cosA = THREE.MathUtils.clamp((a * a + dist * dist - b * b) / (2 * a * dist), -1, 1);
+  const sinA = Math.sqrt(1 - cosA * cosA);
+
+  // Pole direction orthogonal to the shoulder→target line
+  const p = _vD.copy(pole).addScaledVector(d, -pole.dot(d));
+  if (p.lengthSq() < 1e-6) p.set(0, -1, 0).addScaledVector(d, d.y);
+  p.normalize();
+
+  // Elbow position, then the upper arm basis (Y = elbow→shoulder, Z toward the target)
+  const E = _vE.copy(S).addScaledVector(d, cosA * a).addScaledVector(p, sinA * a);
+  const yAxis = _vD.subVectors(S, E).normalize(); // reuse _vD (pole no longer needed)
+  const toT = _vC.subVectors(T, E); // reuse _vC
+  const zAxis = toT.addScaledVector(yAxis, -toT.dot(yAxis));
+  if (zAxis.lengthSq() < 1e-8) zAxis.set(0, 0, 1);
+  zAxis.normalize();
+  const xAxis = _vA.crossVectors(yAxis, zAxis); // reuse _vA (S no longer needed)
+  _mA.makeBasis(xAxis, yAxis, zAxis);
+  upper.quaternion.setFromRotationMatrix(_mA);
+
+  // Forearm: rotate about X so local -Y points from the elbow at the target.
+  _qA.copy(upper.quaternion).invert();
+  const tl = _vC.copy(T).sub(_vE.set(sx * SHOULDER.x, SHOULDER.y, SHOULDER.z)).applyQuaternion(_qA);
+  const vy = tl.y + a;
+  const vz = tl.z;
+  fore.rotation.set(Math.atan2(-vz, -vy), 0, 0);
+
+  // Hand: match the rifle's orientation (chest space → hand-local).
+  _qB.copy(upper.quaternion).multiply(fore.quaternion).invert();
+  hand.quaternion.copy(_qB).multiply(rifle.quaternion);
 }
 
 // ============================================================================
 // 5. SMALL MATH HELPERS
 // ============================================================================
-const clamp01 = (v: number): number => (v < 0 ? 0 : v > 1 ? 1 : v);
-const smooth = (a: number, b: number, t: number): number => {
+export const clamp01 = (v: number): number => (v < 0 ? 0 : v > 1 ? 1 : v);
+export const smooth = (a: number, b: number, t: number): number => {
   const x = clamp01((t - a) / (b - a));
   return x * x * (3 - 2 * x);
 };
-const easeInQuad = (t: number): number => t * t;
-const wrapAngle = (a: number): number => {
+export const easeInQuad = (t: number): number => t * t;
+export const wrapAngle = (a: number): number => {
   a = (a + Math.PI) % (Math.PI * 2);
   if (a < 0) a += Math.PI * 2;
   return a - Math.PI;
 };
-const dampAngle = (from: number, to: number, lambda: number, dt: number): number =>
+export const dampAngle = (from: number, to: number, lambda: number, dt: number): number =>
   from + wrapAngle(to - from) * (1 - Math.exp(-lambda * dt));
 const damp = THREE.MathUtils.damp;
 
 /** Critically-damped-ish spring state. */
-class Spring {
+export class Spring {
   value = 0;
   velocity = 0;
   constructor(private stiffness: number, private damping: number) {}
@@ -543,17 +845,336 @@ class Spring {
   }
 }
 
-type DeathVariant = 'back' | 'forward' | 'side';
+export type DeathVariant = 'back' | 'forward' | 'side';
+
+export interface OperatorPoseState {
+  time: number;
+  yaw: number;
+  hipYaw: number;
+  velX: number;
+  velZ: number;
+  gaitPhase: number;
+  moveAmt: number;
+  runAmt: number;
+  crouchAmt: number;
+  crouchTarget: number;
+  aimWanted: boolean;
+  aimBlend: number;
+  aimPitch: number;
+  reloadProgress: number;
+  recoil: Spring;
+  hitPitch: Spring;
+  hitYaw: Spring;
+  hitHead: Spring;
+}
+
+/**
+ * Shared procedural locomotion, crouch, shouldered-aim, reload, and 2-bone arm IK.
+ */
+export function updateOperatorAlivePose(
+  bones: OperatorBones,
+  s: OperatorPoseState,
+  dt: number,
+  pitchToPlayer: number,
+  isSprinting: boolean,
+  aimTargetOverride?: number
+): void {
+  const t = s.time;
+  const speed = Math.hypot(s.velX, s.velZ);
+
+  // Movement in the operator's frame (+Z forward, +X = its left)
+  const sinY = Math.sin(s.yaw);
+  const cosY = Math.cos(s.yaw);
+  const vFwd = s.velX * sinY + s.velZ * cosY;
+  const vSide = s.velX * cosY - s.velZ * sinY;
+
+  s.moveAmt = dt > 0 ? damp(s.moveAmt, clamp01(speed / 3.0), 8, dt) : clamp01(speed / 3.0);
+  s.crouchAmt = dt > 0 ? damp(s.crouchAmt, s.crouchTarget, 7, dt) : s.crouchTarget;
+  const crouch = s.crouchAmt * (1 - s.moveAmt);
+  s.runAmt = dt > 0 ? damp(s.runAmt, isSprinting ? 1 : clamp01((speed - 3.5) / 2.5), 5, dt) : 0;
+  const move = s.moveAmt;
+  const run = s.runAmt;
+
+  // Lower body turns toward the movement direction (strafe / backpedal); the
+  // torso counter-rotates so it keeps facing the look target.
+  let gaitDir = 1;
+  let moveAngle = 0;
+  if (speed > 0.3) {
+    moveAngle = Math.atan2(vSide, vFwd);
+    if (Math.abs(moveAngle) > Math.PI * 0.6) {
+      gaitDir = -1; // backpedal: legs keep facing forward and walk backward
+      moveAngle = wrapAngle(moveAngle + Math.PI);
+    }
+  }
+  const hipYawTarget = THREE.MathUtils.clamp(moveAngle * 0.85, -1.0, 1.0) * move;
+  s.hipYaw = dt > 0 ? dampAngle(s.hipYaw, hipYawTarget, 6, dt) : hipYawTarget;
+
+  // ---- Gait ----
+  const strideLen = THREE.MathUtils.lerp(1.35, 2.5, clamp01(speed / 6.2));
+  s.gaitPhase += ((Math.PI * 2 * speed) / strideLen) * dt * gaitDir;
+  const phase = s.gaitPhase;
+
+  const legPose = (side: number): { thigh: number; knee: number; ankle: number; splay: number } => {
+    const phi = phase + (side > 0 ? 0 : Math.PI);
+    const swing = Math.sin(phi);
+    const forwardMotion = Math.cos(phi);
+    const swingAmp = (0.42 + 0.26 * run) * move;
+    const thigh = -swing * swingAmp;
+    const lift = Math.pow(Math.max(0, forwardMotion), 1.4);
+    const knee = (0.07 + (0.6 + 0.55 * run) * lift) * move + 0.06 * run * move;
+
+    const stanceThigh = (side > 0 ? -0.16 : 0.1) - crouch * (side > 0 ? 0.95 : 0.55);
+    const stanceKnee = (side > 0 ? 0.2 : 0.14) + crouch * (side > 0 ? 1.55 : 1.85);
+    const idle = 1 - move;
+    const th = thigh + stanceThigh * idle;
+    const kn = knee + stanceKnee * idle;
+    const pushOff = 0.35 * move * Math.max(0, -swing) * Math.max(0, forwardMotion + 0.2);
+    return { thigh: th, knee: kn, ankle: -(th + kn) + pushOff, splay: side * (0.035 + 0.04 * idle) };
+  };
+
+  const L = legPose(1);
+  const R = legPose(-1);
+  bones.thighL.rotation.set(L.thigh, 0, L.splay);
+  bones.shinL.rotation.set(L.knee, 0, 0);
+  bones.footL.rotation.set(L.ankle, 0, -L.splay);
+  bones.thighR.rotation.set(R.thigh, 0, R.splay);
+  bones.shinR.rotation.set(R.knee, 0, 0);
+  bones.footR.rotation.set(R.ankle, 0, -R.splay);
+
+  // Ground the pelvis on whichever leg reaches lower: natural bob, no floating feet.
+  const legReach = (p: { thigh: number; knee: number }): number =>
+    THIGH_LEN * Math.cos(p.thigh) + SHIN_LEN * Math.cos(p.thigh + p.knee) + ANKLE_TO_SOLE;
+  const reach = Math.max(legReach(L), legReach(R));
+  const flight = run * 0.035 * Math.max(0, Math.sin(phase * 2));
+  bones.hips.position.set(Math.sin(t * 0.55) * 0.012 * (1 - move), -HIP_JOINT.y + reach + flight, 0);
+
+  // Pelvis twist/roll with the stride
+  bones.hips.rotation.set(0, s.hipYaw + Math.sin(phase) * 0.09 * move, Math.cos(phase) * 0.045 * move);
+
+  // ---- Aim ----
+  const aimTarget = aimTargetOverride !== undefined ? aimTargetOverride : s.aimWanted ? 1 : 0.15 + 0.15 * (1 - run);
+  s.aimBlend = dt > 0 ? damp(s.aimBlend, aimTarget, 4.5, dt) : aimTarget;
+  const aim = s.aimBlend;
+  s.aimPitch = dt > 0 ? damp(s.aimPitch, pitchToPlayer, 8, dt) : pitchToPlayer;
+
+  const twist = THREE.MathUtils.lerp(-0.14, -0.42, aim);
+  const breathe = Math.sin(t * 1.7) * 0.014 * (1 - 0.6 * move);
+  const lean = 0.06 + (0.12 + 0.12 * run) * move + 0.22 * crouch;
+  const recoil = s.recoil.value;
+  const hitP = s.hitPitch.value;
+  const hitY = s.hitYaw.value;
+
+  const counter = -bones.hips.rotation.y;
+  bones.spine.rotation.set(lean * 0.55 + hitP * 0.5, counter * 0.5 + twist * 0.4 + hitY * 0.4, -Math.cos(phase) * 0.03 * move);
+  bones.chest.rotation.set(
+    lean * 0.45 + breathe - s.aimPitch * 0.3 * aim - recoil * 0.035 + hitP * 0.5,
+    counter * 0.5 + twist * 0.6 + hitY * 0.6,
+    0
+  );
+  const torsoPitch = bones.spine.rotation.x + bones.chest.rotation.x;
+  const torsoYaw = bones.hips.rotation.y + bones.spine.rotation.y + bones.chest.rotation.y;
+
+  // Rifle: low ready while moving, shouldered and aimed when engaged.
+  const sway = 1 - aim * 0.7;
+  _vA.lerpVectors(RIFLE_POS_LOW, RIFLE_POS_AIM, aim);
+  _vA.y += Math.abs(Math.cos(phase)) * 0.012 * move;
+  _vA.z -= recoil * 0.045;
+  bones.rifle.position.copy(_vA);
+  const lowPitch = 0.5 - 0.15 * run;
+  const aimRifle = -s.aimPitch - torsoPitch;
+  bones.rifle.rotation.set(
+    THREE.MathUtils.lerp(lowPitch, aimRifle, aim) - recoil * 0.11 + hitP * 0.9 + Math.sin(t * 0.9) * 0.012 * sway +
+      Math.sin(phase * 2) * 0.03 * move * (1 - aim),
+    -torsoYaw + THREE.MathUtils.lerp(0.28, 0, aim) + hitY * 0.8 + Math.sin(t * 0.7 + 1.3) * 0.012 * sway,
+    THREE.MathUtils.lerp(0.25, 0.04, aim)
+  );
+
+  // Head: look along aimPitch, cheek-weld when aiming, snap on headshots.
+  bones.head.rotation.set(
+    -s.aimPitch * (0.6 - 0.25 * aim) + aim * 0.16 - torsoPitch * 0.6 + s.hitHead.value * 0.6,
+    -torsoYaw * 0.92,
+    aim * 0.1
+  );
+
+  // Reload: cant the rifle, bring it in, and move the support hand to the magazine.
+  const rl = s.reloadProgress > 0 ? Math.sin(Math.min(1, s.reloadProgress) * Math.PI) : 0;
+  if (rl > 0) {
+    bones.rifle.rotation.x += 0.35 * rl;
+    bones.rifle.rotation.z += 0.55 * rl;
+    bones.rifle.position.z -= 0.06 * rl;
+    bones.rifle.position.y -= 0.04 * rl;
+  }
+  const supportWrist = rl > 0 ? _vSupport.lerpVectors(RIFLE_FORE_WRIST, RIFLE_MAG_WRIST, smooth(0.1, 0.6, rl)) : RIFLE_FORE_WRIST;
+
+  // Arms: 2-bone IK onto the rifle, hands take the rifle's orientation.
+  bones.rifle.updateMatrix();
+  solveOperatorArm(bones.rifle, bones.uArmR, bones.fArmR, bones.handR, -1, RIFLE_GRIP_WRIST, POLE_R);
+  solveOperatorArm(bones.rifle, bones.uArmL, bones.fArmL, bones.handL, 1, supportWrist, POLE_L);
+}
+
+export interface OperatorDeathState {
+  deathTimer: number;
+  deathVariant: DeathVariant;
+  deathSide: number;
+  rifleDetached: boolean;
+  rifleVel: THREE.Vector3;
+  rifleSpin: THREE.Vector3;
+  deathGroundY: number;
+}
+
+export const OPERATOR_DEATH_FALL = 0.95;
+export const OPERATOR_DEATH_LIE = 1.0;
+export const OPERATOR_DEATH_SINK = 0.45;
+
+/**
+ * Shared procedural death collapse + weapon drop. Returns true once finished (DEAD).
+ */
+export function updateOperatorDeathPose(
+  group: THREE.Group,
+  bones: OperatorBones,
+  deathContactBones: readonly THREE.Object3D[],
+  scene: THREE.Scene,
+  d: OperatorDeathState,
+  dt: number
+): boolean {
+  d.deathTimer += dt;
+  const t = d.deathTimer;
+  const v = d.deathVariant;
+  const side = d.deathSide;
+
+  if (!d.rifleDetached && t > 0.12) {
+    d.rifleDetached = true;
+    group.updateMatrixWorld(true);
+    scene.attach(bones.rifle);
+    d.rifleVel.set((Math.random() - 0.5) * 1.2, 0.6, (Math.random() - 0.5) * 1.2);
+    d.rifleSpin.set((Math.random() - 0.5) * 6, (Math.random() - 0.5) * 4, (Math.random() - 0.5) * 8);
+  }
+  if (d.rifleDetached) {
+    const groundY = d.deathGroundY + 0.04;
+    if (bones.rifle.position.y > groundY) {
+      d.rifleVel.y -= 9.8 * dt;
+      bones.rifle.position.addScaledVector(d.rifleVel, dt);
+      bones.rifle.rotation.x += d.rifleSpin.x * dt;
+      bones.rifle.rotation.y += d.rifleSpin.y * dt;
+      bones.rifle.rotation.z += d.rifleSpin.z * dt;
+      if (bones.rifle.position.y <= groundY) {
+        bones.rifle.position.y = groundY;
+        bones.rifle.rotation.set(0, bones.rifle.rotation.y, Math.PI * 0.5);
+      }
+    }
+  }
+
+  const buckle = smooth(0, 0.32, t);
+  const fall = easeInQuad(clamp01((t - 0.14) / (OPERATOR_DEATH_FALL - 0.14)));
+  const settle = smooth(OPERATOR_DEATH_FALL - 0.05, OPERATOR_DEATH_FALL + 0.25, t);
+  const limp = smooth(0.05, 0.4, t);
+  const armX = v === 'back' ? -0.9 : v === 'side' ? -0.55 : -0.25;
+  const armZ = v === 'back' ? 1.4 : v === 'side' ? 1.1 : 0.45;
+  bones.uArmR.quaternion.slerp(_qA.setFromEuler(_eA.set(armX, 0, -armZ)), limp * 0.25);
+  bones.uArmL.quaternion.slerp(_qA.setFromEuler(_eA.set(armX, 0, armZ)), limp * 0.25);
+  bones.fArmR.rotation.x = damp(bones.fArmR.rotation.x, -0.5, 6, dt);
+  bones.fArmL.rotation.x = damp(bones.fArmL.rotation.x, -0.4, 6, dt);
+
+  if (v === 'back') {
+    bones.thighL.rotation.x = -0.55 * buckle + 0.35 * fall;
+    bones.thighR.rotation.x = -0.35 * buckle + 0.45 * fall;
+    bones.shinL.rotation.x = 1.1 * buckle - 0.8 * fall;
+    bones.shinR.rotation.x = 0.8 * buckle - 0.55 * fall;
+    bones.spine.rotation.x = -0.25 * buckle - 0.1 * fall;
+    bones.chest.rotation.x = -0.2 * buckle;
+    bones.head.rotation.x = -0.35 * buckle + 0.2 * settle;
+    bones.hips.position.y = THREE.MathUtils.lerp(HIPS_REST_Y, 0.62, buckle);
+    group.rotation.x = -fall * (Math.PI * 0.47);
+    group.position.y = d.deathGroundY + fall * 0.12;
+  } else if (v === 'forward') {
+    bones.thighL.rotation.x = -1.25 * buckle + 1.25 * fall;
+    bones.thighR.rotation.x = -1.05 * buckle + 1.05 * fall;
+    bones.shinL.rotation.x = 1.75 * buckle - 1.62 * fall;
+    bones.shinR.rotation.x = 1.6 * buckle - 1.45 * fall;
+    bones.footL.rotation.x = 0.5 * fall;
+    bones.footR.rotation.x = 0.4 * fall;
+    bones.spine.rotation.x = 0.35 * buckle - 0.32 * fall;
+    bones.chest.rotation.x = 0.3 * buckle - 0.3 * fall;
+    bones.head.rotation.x = 0.4 * buckle - 0.75 * settle;
+    bones.head.rotation.y = 0.9 * settle * side;
+    bones.hips.position.y = THREE.MathUtils.lerp(THREE.MathUtils.lerp(HIPS_REST_Y, 0.5, buckle), HIPS_REST_Y, fall);
+    group.rotation.x = fall * 1.5;
+    group.position.y = d.deathGroundY;
+  } else {
+    bones.hips.rotation.y += side * 2.2 * dt * (1 - fall);
+    bones.thighL.rotation.x = -0.6 * buckle;
+    bones.thighR.rotation.x = -0.2 * buckle;
+    bones.shinL.rotation.x = 1.0 * buckle;
+    bones.shinR.rotation.x = 0.5 * buckle;
+    bones.spine.rotation.z = side * 0.3 * buckle;
+    bones.chest.rotation.z = side * 0.2 * buckle;
+    bones.head.rotation.z = side * 0.4 * buckle;
+    bones.hips.position.y = THREE.MathUtils.lerp(HIPS_REST_Y, 0.66, buckle);
+    group.rotation.z = -side * fall * (Math.PI * 0.46);
+    group.position.y = d.deathGroundY + fall * 0.1;
+  }
+
+  group.updateMatrixWorld(true);
+  let minY = Infinity;
+  for (const bone of deathContactBones) {
+    bone.getWorldPosition(_vA);
+    if (_vA.y < minY) minY = _vA.y;
+  }
+  const floor = d.deathGroundY + 0.09;
+  if (minY < floor) group.position.y += floor - minY;
+
+  const sinkStart = OPERATOR_DEATH_FALL + OPERATOR_DEATH_LIE;
+  if (t > sinkStart) {
+    const k = clamp01((t - sinkStart) / OPERATOR_DEATH_SINK);
+    group.position.y -= k * 0.7;
+    if (d.rifleDetached) bones.rifle.position.y = d.deathGroundY + 0.04 - k * 0.3;
+  }
+  return t >= sinkStart + OPERATOR_DEATH_SINK;
+}
+
+/**
+ * Restores rig hierarchy & bone rotations after death (used on respawn or puppet reconciliation).
+ */
+export function resetOperatorRigAfterDeath(
+  group: THREE.Group,
+  bones: OperatorBones,
+  d: OperatorDeathState,
+  yaw: number
+): void {
+  if (d.rifleDetached) {
+    bones.chest.add(bones.rifle);
+    d.rifleDetached = false;
+  }
+  d.deathTimer = 0;
+  group.rotation.set(0, yaw, 0);
+  bones.hips.position.set(0, HIPS_REST_Y, 0);
+  bones.hips.rotation.set(0, 0, 0);
+  bones.spine.rotation.set(0, 0, 0);
+  bones.chest.rotation.set(0, 0, 0);
+  bones.head.rotation.set(0, 0, 0);
+  bones.rifle.position.copy(RIFLE_POS_LOW);
+  bones.rifle.rotation.set(0, 0, 0);
+  bones.thighL.rotation.set(0, 0, 0);
+  bones.shinL.rotation.set(0, 0, 0);
+  bones.footL.rotation.set(0, 0, 0);
+  bones.thighR.rotation.set(0, 0, 0);
+  bones.shinR.rotation.set(0, 0, 0);
+  bones.footR.rotation.set(0, 0, 0);
+}
 
 // ============================================================================
 // 6. ENEMY
 // ============================================================================
 export class Enemy {
+  private static nextId = 1;
+
+  public readonly id: number;
+  public isPuppet = false;
   public readonly group = new THREE.Group();
   public hp = 100;
   public readonly maxHp = 100;
   public speed = 4.6;
-  public state: 'CHASING' | 'DYING' | 'DEAD' = 'CHASING';
+  public state: EnemyLifecycleState = 'CHASING';
   public hitFlashTimer = 0;
   public deathTimer = 0;
   public attackCooldown = 0;
@@ -561,31 +1182,15 @@ export class Enemy {
 
   private readonly scene: THREE.Scene;
 
-  // Bones
-  private readonly hips = new THREE.Group();
-  private readonly spine = new THREE.Group();
-  private readonly chest = new THREE.Group();
-  private readonly head = new THREE.Group();
-  private readonly rifle = new THREE.Group();
-  private readonly uArmR = new THREE.Group();
-  private readonly fArmR = new THREE.Group();
-  private readonly handR = new THREE.Group();
-  private readonly uArmL = new THREE.Group();
-  private readonly fArmL = new THREE.Group();
-  private readonly handL = new THREE.Group();
-  private readonly thighR = new THREE.Group();
-  private readonly shinR = new THREE.Group();
-  private readonly footR = new THREE.Group();
-  private readonly thighL = new THREE.Group();
-  private readonly shinL = new THREE.Group();
-  private readonly footL = new THREE.Group();
-
+  // Rig & muzzle
+  private readonly bones: OperatorBones;
   private readonly muzzleFlashMesh: THREE.Mesh;
   private muzzleFlashTimer = 0;
+  private readonly deathContactBones: THREE.Object3D[];
 
   // Per-enemy material clones (for the hit flash)
   private readonly materials: Record<MatKind, THREE.MeshStandardMaterial>;
-  private readonly matOriginals: { mat: THREE.MeshStandardMaterial; color: number; emissive: number; intensity: number }[] = [];
+  private readonly matOriginals: OperatorMaterialOriginal[];
 
   // ---- Squad-wide fire discipline ----
   /** How many enemies may be firing a burst at the same moment (raised with waves). */
@@ -651,6 +1256,11 @@ export class Enemy {
   private waypointZ = 0;
   private staggerTimer = 0;
 
+  // Network puppet interpolation state
+  private hasPuppetSnap = false;
+  private readonly puppetTargetPos = new THREE.Vector3();
+  private puppetTargetYaw = 0;
+
   // Animation state
   private time = Math.random() * 10;
   private yaw = 0;
@@ -674,16 +1284,6 @@ export class Enemy {
   private readonly rifleVel = new THREE.Vector3();
   private readonly rifleSpin = new THREE.Vector3();
   private deathGroundY = 0;
-  /** Joints checked against the ground while falling. */
-  private readonly deathContactBones: THREE.Object3D[] = [
-    this.head,
-    this.chest,
-    this.hips,
-    this.shinL,
-    this.shinR,
-    this.footL,
-    this.footR,
-  ];
 
   constructor(
     scene: THREE.Scene,
@@ -691,8 +1291,16 @@ export class Enemy {
     speed: number,
     isSoftwareGl: boolean,
     role: EnemyRole = 'rifleman',
-    skill = 0.5
+    skill = 0.5,
+    id?: number
   ) {
+    if (id !== undefined) {
+      this.id = id;
+      Enemy.nextId = Math.max(Enemy.nextId, id + 1);
+    } else {
+      this.id = Enemy.nextId++;
+    }
+
     this.scene = scene;
     this.speed = speed;
     this.role = role;
@@ -700,102 +1308,28 @@ export class Enemy {
     this.lastSeenX = spawnPos.x;
     this.lastSeenZ = spawnPos.z;
     this.group.position.copy(spawnPos);
+    this.puppetTargetPos.copy(spawnPos);
     this.waypointX = spawnPos.x;
     this.waypointZ = spawnPos.z;
     this.yaw = Math.random() * Math.PI * 2;
+    this.puppetTargetYaw = this.yaw;
     // Yaw first, then pitch/roll, so death falls happen in the enemy's own frame.
     this.group.rotation.order = 'YXZ';
     this.group.rotation.y = this.yaw;
 
     // ---- Materials (cloned so the hit flash only affects this enemy) ----
-    const base = getBaseMaterials();
-    this.materials = {} as Record<MatKind, THREE.MeshStandardMaterial>;
-    for (const kind of MAT_KINDS) {
-      const m = base[kind].clone();
-      this.materials[kind] = m;
-      this.matOriginals.push({
-        mat: m,
-        color: m.color.getHex(),
-        emissive: m.emissive.getHex(),
-        intensity: m.emissiveIntensity,
-      });
-    }
+    const matInst = createOperatorMaterialInstance();
+    this.materials = matInst.materials;
+    this.matOriginals = matInst.matOriginals;
 
-    // ---- Skeleton ----
-    this.group.add(this.hips);
-    this.hips.position.set(0, HIPS_REST_Y, 0);
-    this.hips.add(this.spine);
-    this.spine.position.set(0, SPINE_Y, 0);
-    this.spine.add(this.chest);
-    this.chest.position.set(0, CHEST_Y, 0);
-    this.chest.add(this.head);
-    this.head.position.set(0, NECK_Y, 0);
-    this.chest.add(this.rifle);
-    this.rifle.position.copy(RIFLE_POS_LOW);
-
-    const arm = (u: THREE.Group, f: THREE.Group, h: THREE.Group, sx: number): void => {
-      this.chest.add(u);
-      u.position.set(sx * SHOULDER.x, SHOULDER.y, SHOULDER.z);
-      u.add(f);
-      f.position.set(0, -UPPER_ARM_LEN, 0);
-      f.add(h);
-      h.position.set(0, -FOREARM_LEN, 0);
-    };
-    arm(this.uArmR, this.fArmR, this.handR, -1);
-    arm(this.uArmL, this.fArmL, this.handL, 1);
-
-    const leg = (t: THREE.Group, s: THREE.Group, f: THREE.Group, sx: number): void => {
-      this.hips.add(t);
-      t.position.set(sx * HIP_JOINT.x, HIP_JOINT.y, 0);
-      t.add(s);
-      s.position.set(0, -THIGH_LEN, 0);
-      s.add(f);
-      f.position.set(0, -SHIN_LEN, 0);
-    };
-    leg(this.thighR, this.shinR, this.footR, -1);
-    leg(this.thighL, this.shinL, this.footL, 1);
-
-    // ---- Meshes from the shared blueprint ----
-    const bones: Record<BoneName, THREE.Group> = {
-      hips: this.hips,
-      spine: this.spine,
-      chest: this.chest,
-      head: this.head,
-      rifle: this.rifle,
-      uArmR: this.uArmR,
-      fArmR: this.fArmR,
-      handR: this.handR,
-      uArmL: this.uArmL,
-      fArmL: this.fArmL,
-      handL: this.handL,
-      thighR: this.thighR,
-      shinR: this.shinR,
-      footR: this.footR,
-      thighL: this.thighL,
-      shinL: this.shinL,
-      footL: this.footL,
-    };
-    const castShadow = !isSoftwareGl;
-    for (const [bone, entries] of getBlueprint()) {
-      for (const entry of entries) {
-        const mesh = new THREE.Mesh(entry.geometry, this.materials[entry.mat]);
-        mesh.castShadow = castShadow && entry.mat !== 'glow';
-        mesh.receiveShadow = castShadow;
-        mesh.userData = { enemy: this, isHead: HEAD_BONES.has(bone) };
-        bones[bone].add(mesh);
-      }
-    }
-
-    // ---- Muzzle flash ----
-    const flashMat = new THREE.MeshBasicMaterial({ color: 0xffb703, transparent: true, opacity: 0.92 });
-    this.muzzleFlashMesh = new THREE.Mesh(new THREE.OctahedronGeometry(0.09, 0), flashMat);
-    this.muzzleFlashMesh.scale.set(0.85, 0.85, 2.2);
-    this.muzzleFlashMesh.position.copy(RIFLE_MUZZLE);
-    this.muzzleFlashMesh.visible = false;
-    // Raycasting ignores `visible`, so the hidden flash would otherwise soak up
-    // shots aimed at the barrel tip and count them as environment hits.
-    this.muzzleFlashMesh.raycast = () => {};
-    this.rifle.add(this.muzzleFlashMesh);
+    // ---- Shared 17-bone rig ----
+    const rig = createOperatorRig(this.group, this.materials, isSoftwareGl, (bone) => ({
+      enemy: this,
+      isHead: HEAD_BONES.has(bone),
+    }));
+    this.bones = rig.bones;
+    this.muzzleFlashMesh = rig.muzzleFlashMesh;
+    this.deathContactBones = rig.deathContactBones;
 
     this.animateAlive(0, 20, 0, false);
     scene.add(this.group);
@@ -804,13 +1338,8 @@ export class Enemy {
   // --------------------------------------------------------------------------
   // DAMAGE
   // --------------------------------------------------------------------------
-  /**
-   * @param fromPos where the shot came from (drives the flinch and death direction)
-   * @param isHead headshot: adds a head snap
-   */
-  public takeDamage(amount: number, fromPos?: THREE.Vector3, isHead = false): boolean {
-    if (this.state !== 'CHASING') return false;
-    this.hp -= amount;
+  /** Visual hit flash + directional flinch without mutating HP (useful for puppet feedback). */
+  public flashHit(fromPos?: THREE.Vector3, isHead = false): { localFwd: number; localSide: number } {
     this.hitFlashTimer = 0.12;
     this.setFlashColor(true);
 
@@ -834,6 +1363,17 @@ export class Enemy {
     this.hitYaw.kick(-localSide * 9);
     if (isHead) this.hitHead.kick(localFwd * 14 + 3);
     this.staggerTimer = 0.22;
+    return { localFwd, localSide };
+  }
+
+  /**
+   * @param fromPos where the shot came from (drives the flinch and death direction)
+   * @param isHead headshot: adds a head snap
+   */
+  public takeDamage(amount: number, fromPos?: THREE.Vector3, isHead = false): boolean {
+    if (this.state !== 'CHASING') return false;
+    this.hp -= amount;
+    const { localFwd, localSide } = this.flashHit(fromPos, isHead);
 
     // Getting shot: spot the shooter, get rattled, and (when hurt) look for cover.
     if (fromPos) {
@@ -846,50 +1386,115 @@ export class Enemy {
 
     if (this.hp <= 0) {
       this.hp = 0;
-      this.state = 'DYING';
-      this.deathTimer = 0;
-      this.muzzleFlashMesh.visible = false;
-      this.deathGroundY = this.group.position.y;
-      // Shot from behind → fall forward; strong side hit or headshot → spin to the side.
-      const r = Math.random();
-      if (localFwd > 0.4 && r < 0.75) this.deathVariant = 'forward';
-      else if (Math.abs(localSide) > 0.55 || (isHead && r < 0.5)) this.deathVariant = 'side';
-      else this.deathVariant = r < 0.18 ? 'forward' : 'back';
-      this.deathSide = localSide >= 0 ? 1 : -1;
+      this.beginDeath(localFwd, localSide, isHead);
       return true;
     }
     return false;
   }
 
+  private beginDeath(localFwd: number, localSide: number, isHead: boolean): void {
+    this.state = 'DYING';
+    this.deathTimer = 0;
+    this.muzzleFlashMesh.visible = false;
+    this.deathGroundY = this.group.position.y;
+    // Shot from behind → fall forward; strong side hit or headshot → spin to the side.
+    const r = Math.random();
+    if (localFwd > 0.4 && r < 0.75) this.deathVariant = 'forward';
+    else if (Math.abs(localSide) > 0.55 || (isHead && r < 0.5)) this.deathVariant = 'side';
+    else this.deathVariant = r < 0.18 ? 'forward' : 'back';
+    this.deathSide = localSide >= 0 ? 1 : -1;
+  }
+
   private setFlashColor(flashing: boolean): void {
-    for (const o of this.matOriginals) {
-      if (flashing) {
-        o.mat.color.setHex(0xff3030);
-        o.mat.emissive.setHex(0x990000);
-        o.mat.emissiveIntensity = 0.85;
-      } else {
-        o.mat.color.setHex(o.color);
-        o.mat.emissive.setHex(o.emissive);
-        o.mat.emissiveIntensity = o.intensity;
-      }
-    }
+    setOperatorFlashColor(this.matOriginals, flashing);
   }
 
   // --------------------------------------------------------------------------
-  // UPDATE (AI + animation)
+  // NETWORK PUPPET SUPPORT
   // --------------------------------------------------------------------------
-  /**
-   * @param onAttackPlayer called for each enemy bullet that hits the player
-   * @param onShotFired called for every enemy bullet (tracer + sound): muzzle → end point
-   */
-  public update(
-    dt: number,
-    playerPos: THREE.Vector3,
-    map: MossyHollowMap,
-    otherEnemies: Enemy[],
-    onAttackPlayer: (damage: number, enemyPos: THREE.Vector3, role?: EnemyRole) => void,
-    onShotFired?: (from: THREE.Vector3, to: THREE.Vector3, hit: boolean) => void
-  ): void {
+  public getNetworkSnapshot(): EnemyNetworkSnapshot {
+    return {
+      id: this.id,
+      role: this.role,
+      skill: this.skill,
+      x: this.group.position.x,
+      y: this.group.position.y,
+      z: this.group.position.z,
+      yaw: this.yaw,
+      hp: this.hp,
+      maxHp: this.maxHp,
+      state: this.state,
+      aiState: this.aiState,
+      crouchAmt: this.crouchTarget,
+      aimWanted: this.aimWanted,
+      reloadProgress: this.reloadProgress,
+    };
+  }
+
+  public applyNetworkSnapshot(snap: EnemyNetworkSnapshot): void {
+    this.isPuppet = true;
+    const prevHp = this.hp;
+    this.hp = snap.hp;
+    this.aiState = snap.aiState;
+    this.crouchTarget = snap.crouchAmt;
+    this.aimWanted = snap.aimWanted;
+    this.reloadProgress = snap.reloadProgress;
+    this.puppetTargetPos.set(snap.x, snap.y, snap.z);
+    this.puppetTargetYaw = snap.yaw;
+
+    if (!this.hasPuppetSnap) {
+      this.hasPuppetSnap = true;
+      this.group.position.copy(this.puppetTargetPos);
+      this.yaw = snap.yaw;
+      this.group.rotation.y = this.yaw;
+    } else if (this.group.position.distanceToSquared(this.puppetTargetPos) > 36) {
+      // Snap on large teleports instead of sliding across the map
+      this.group.position.copy(this.puppetTargetPos);
+      this.velX = 0;
+      this.velZ = 0;
+    }
+
+    if (snap.hp < prevHp && this.hitFlashTimer <= 0 && snap.state === 'CHASING') {
+      this.hitFlashTimer = 0.12;
+      this.setFlashColor(true);
+    }
+
+    if (snap.state === 'DYING' && this.state === 'CHASING') {
+      this.beginDeath(-1, (this.id % 2 === 0 ? 1 : -1) * 0.2, false);
+    } else if (snap.state === 'DEAD' && this.state !== 'DEAD') {
+      this.state = 'DEAD';
+      this.muzzleFlashMesh.visible = false;
+    } else if (snap.state === 'CHASING' && this.state !== 'CHASING') {
+      this.state = 'CHASING';
+      const deathState: OperatorDeathState = {
+        deathTimer: this.deathTimer,
+        deathVariant: this.deathVariant,
+        deathSide: this.deathSide,
+        rifleDetached: this.rifleDetached,
+        rifleVel: this.rifleVel,
+        rifleSpin: this.rifleSpin,
+        deathGroundY: this.deathGroundY,
+      };
+      resetOperatorRigAfterDeath(this.group, this.bones, deathState, this.yaw);
+      this.deathTimer = deathState.deathTimer;
+      this.rifleDetached = deathState.rifleDetached;
+    }
+  }
+
+  public triggerRemoteShot(): void {
+    if (this.state !== 'CHASING') return;
+    this.recoil.kick(6.5);
+    this.muzzleFlashTimer = 0.06;
+    this.muzzleFlashMesh.visible = true;
+  }
+
+  public getMuzzleWorldPosition(out: THREE.Vector3): THREE.Vector3 {
+    this.group.updateMatrixWorld(true);
+    out.copy(RIFLE_MUZZLE);
+    return this.bones.rifle.localToWorld(out);
+  }
+
+  private stepCommonTimers(dt: number): void {
     this.time += dt;
 
     if (this.hitFlashTimer > 0) {
@@ -906,6 +1511,87 @@ export class Enemy {
     this.hitYaw.step(dt);
     this.hitHead.step(dt);
     if (this.staggerTimer > 0) this.staggerTimer -= dt;
+  }
+
+  public updatePuppet(dt: number, lookTargetPos?: THREE.Vector3): void {
+    this.stepCommonTimers(dt);
+
+    if (this.state === 'DYING') {
+      this.animateDeath(dt);
+      return;
+    }
+    if (this.state === 'DEAD') return;
+
+    const prevX = this.group.position.x;
+    const prevZ = this.group.position.z;
+
+    if (dt > 0) {
+      this.group.position.x = damp(this.group.position.x, this.puppetTargetPos.x, 14, dt);
+      this.group.position.y = damp(this.group.position.y, this.puppetTargetPos.y, 16, dt);
+      this.group.position.z = damp(this.group.position.z, this.puppetTargetPos.z, 14, dt);
+      this.yaw = dampAngle(this.yaw, this.puppetTargetYaw, 14, dt);
+      this.group.rotation.y = this.yaw;
+
+      const vx = (this.group.position.x - prevX) / dt;
+      const vz = (this.group.position.z - prevZ) / dt;
+      this.velX = damp(this.velX, vx, 12, dt);
+      this.velZ = damp(this.velZ, vz, 12, dt);
+    }
+
+    let distToTarget = 15;
+    let pitchToTarget = 0;
+    if (lookTargetPos) {
+      const dx = lookTargetPos.x - this.group.position.x;
+      const dz = lookTargetPos.z - this.group.position.z;
+      distToTarget = Math.hypot(dx, dz);
+      const dy = lookTargetPos.y - (this.group.position.y + 1.45);
+      pitchToTarget = THREE.MathUtils.clamp(Math.atan2(dy, Math.max(1.0, distToTarget)), -0.7, 0.7);
+    }
+
+    const speed = Math.hypot(this.velX, this.velZ);
+    const isSprinting = this.aiState === 'ADVANCE' && speed > 4.2;
+    this.animateAlive(dt, distToTarget, pitchToTarget, isSprinting);
+  }
+
+  // --------------------------------------------------------------------------
+  // UPDATE (AI + animation)
+  // --------------------------------------------------------------------------
+  private pickClosestTarget(playerTarget: THREE.Vector3 | readonly THREE.Vector3[]): THREE.Vector3 | null {
+    if (playerTarget instanceof THREE.Vector3) return playerTarget;
+    let closest: THREE.Vector3 | null = null;
+    let bestDistSq = Infinity;
+    for (let i = 0; i < playerTarget.length; i++) {
+      const candidate = playerTarget[i];
+      const dx = candidate.x - this.group.position.x;
+      const dz = candidate.z - this.group.position.z;
+      const dSq = dx * dx + dz * dz;
+      if (dSq < bestDistSq) {
+        bestDistSq = dSq;
+        closest = candidate;
+      }
+    }
+    return closest;
+  }
+
+  /**
+   * @param onAttackPlayer called for each enemy bullet that hits the player
+   * @param onShotFired called for every enemy bullet (tracer + sound): muzzle → end point
+   */
+  public update(
+    dt: number,
+    playerTarget: THREE.Vector3 | readonly THREE.Vector3[],
+    map: MossyHollowMap,
+    otherEnemies: Enemy[],
+    onAttackPlayer: (damage: number, enemyPos: THREE.Vector3, role?: EnemyRole) => void,
+    onShotFired?: (from: THREE.Vector3, to: THREE.Vector3, hit: boolean) => void
+  ): void {
+    const playerPos = this.pickClosestTarget(playerTarget);
+    if (this.isPuppet) {
+      this.updatePuppet(dt, playerPos ?? undefined);
+      return;
+    }
+
+    this.stepCommonTimers(dt);
 
     if (this.state === 'DYING') {
       this.releaseFireToken();
@@ -913,6 +1599,20 @@ export class Enemy {
       return;
     }
     if (this.state === 'DEAD') return;
+
+    if (!playerPos) {
+      this.releaseFireToken();
+      this.burstLeft = 0;
+      if (dt > 0) {
+        this.velX = damp(this.velX, 0, 12, dt);
+        this.velZ = damp(this.velZ, 0, 12, dt);
+      }
+      this.aimWanted = false;
+      this.crouchTarget = 0;
+      this.reloadProgress = 0;
+      this.animateAlive(dt, 99, 0, false);
+      return;
+    }
 
     const px = playerPos.x;
     const pz = playerPos.z;
@@ -1478,7 +2178,7 @@ export class Enemy {
     // Muzzle position in world space (for the tracer)
     this.group.updateMatrixWorld(true);
     const from = _vC.copy(RIFLE_MUZZLE);
-    this.rifle.localToWorld(from);
+    this.bones.rifle.localToWorld(from);
 
     const to = _vD.set(
       playerPos.x + (Math.random() - 0.5) * 0.25,
@@ -1504,321 +2204,65 @@ export class Enemy {
   // LIVING POSE
   // --------------------------------------------------------------------------
   private animateAlive(dt: number, distToPlayer: number, pitchToPlayer: number, isSprinting: boolean): void {
-    const t = this.time;
-    const speed = Math.hypot(this.velX, this.velZ);
-
-    // Movement in the enemy's frame (+Z forward, +X = its left)
-    const s = Math.sin(this.yaw);
-    const c = Math.cos(this.yaw);
-    const vFwd = this.velX * s + this.velZ * c;
-    const vSide = this.velX * c - this.velZ * s;
-
-    this.moveAmt = dt > 0 ? damp(this.moveAmt, clamp01(speed / 3.0), 8, dt) : clamp01(speed / 3.0);
-    this.crouchAmt = dt > 0 ? damp(this.crouchAmt, this.crouchTarget, 7, dt) : this.crouchTarget;
-    const crouch = this.crouchAmt * (1 - this.moveAmt);
-    this.runAmt = dt > 0 ? damp(this.runAmt, isSprinting ? 1 : clamp01((speed - 3.5) / 2.5), 5, dt) : 0;
-    const move = this.moveAmt;
-    const run = this.runAmt;
-
-    // Lower body turns toward the movement direction (strafe / backpedal); the
-    // torso counter-rotates so it keeps facing the player.
-    let gaitDir = 1;
-    let moveAngle = 0;
-    if (speed > 0.3) {
-      moveAngle = Math.atan2(vSide, vFwd);
-      if (Math.abs(moveAngle) > Math.PI * 0.6) {
-        gaitDir = -1; // backpedal: legs keep facing forward and walk backward
-        moveAngle = wrapAngle(moveAngle + Math.PI);
-      }
-    }
-    const hipYawTarget = THREE.MathUtils.clamp(moveAngle * 0.85, -1.0, 1.0) * move;
-    this.hipYaw = dt > 0 ? dampAngle(this.hipYaw, hipYawTarget, 6, dt) : hipYawTarget;
-
-    // ---- Gait ----
-    const strideLen = THREE.MathUtils.lerp(1.35, 2.5, clamp01(speed / 6.2));
-    this.gaitPhase += ((Math.PI * 2 * speed) / strideLen) * dt * gaitDir;
-    const phase = this.gaitPhase;
-
-    const legPose = (side: number): { thigh: number; knee: number; ankle: number; splay: number } => {
-      // side: +1 = left leg (+X), -1 = right leg
-      const phi = phase + (side > 0 ? 0 : Math.PI);
-      const swing = Math.sin(phi); // +1 = leg forward
-      const forwardMotion = Math.cos(phi); // > 0 while the leg swings forward
-      const swingAmp = (0.42 + 0.26 * run) * move;
-      const thigh = -swing * swingAmp;
-      const lift = Math.pow(Math.max(0, forwardMotion), 1.4);
-      const knee = (0.07 + (0.6 + 0.55 * run) * lift) * move + 0.06 * run * move;
-
-      // Idle combat stance: left foot forward, feet apart, soft knees; deep
-      // knee bend when crouched behind cover.
-      const stanceThigh = (side > 0 ? -0.16 : 0.1) - crouch * (side > 0 ? 0.95 : 0.55);
-      const stanceKnee = (side > 0 ? 0.2 : 0.14) + crouch * (side > 0 ? 1.55 : 1.85);
-      const idle = 1 - move;
-      const th = thigh + stanceThigh * idle;
-      const kn = knee + stanceKnee * idle;
-      // Keep the sole roughly flat; push off with the toes at the end of the stance phase.
-      const pushOff = 0.35 * move * Math.max(0, -swing) * Math.max(0, forwardMotion + 0.2);
-      return { thigh: th, knee: kn, ankle: -(th + kn) + pushOff, splay: side * (0.035 + 0.04 * idle) };
-    };
-
-    const L = legPose(1);
-    const R = legPose(-1);
-    this.thighL.rotation.set(L.thigh, 0, L.splay);
-    this.shinL.rotation.set(L.knee, 0, 0);
-    this.footL.rotation.set(L.ankle, 0, -L.splay);
-    this.thighR.rotation.set(R.thigh, 0, R.splay);
-    this.shinR.rotation.set(R.knee, 0, 0);
-    this.footR.rotation.set(R.ankle, 0, -R.splay);
-
-    // Ground the pelvis on whichever leg reaches lower: natural bob, no floating feet.
-    const legReach = (p: { thigh: number; knee: number }): number =>
-      THIGH_LEN * Math.cos(p.thigh) + SHIN_LEN * Math.cos(p.thigh + p.knee) + ANKLE_TO_SOLE;
-    const reach = Math.max(legReach(L), legReach(R));
-    const flight = run * 0.035 * Math.max(0, Math.sin(phase * 2)); // tiny airborne lift when running
-    this.hips.position.set(
-      Math.sin(t * 0.55) * 0.012 * (1 - move), // idle weight shift
-      -HIP_JOINT.y + reach + flight,
-      0
-    );
-
-    // Pelvis twist/roll with the stride
-    this.hips.rotation.set(0, this.hipYaw + Math.sin(phase) * 0.09 * move, Math.cos(phase) * 0.045 * move);
-
-    // ---- Aim ----
-    const aimTarget = this.aimWanted ? 1 : 0.15 + 0.15 * (1 - run);
     void distToPlayer;
-    this.aimBlend = dt > 0 ? damp(this.aimBlend, aimTarget, 4.5, dt) : aimTarget;
-    const aim = this.aimBlend;
-    this.aimPitch = dt > 0 ? damp(this.aimPitch, pitchToPlayer, 8, dt) : pitchToPlayer;
-
-    // Bladed shooting stance: torso twists so the support shoulder leads.
-    const twist = THREE.MathUtils.lerp(-0.14, -0.42, aim);
-    const breathe = Math.sin(t * 1.7) * 0.014 * (1 - 0.6 * move);
-    const lean = 0.06 + (0.12 + 0.12 * run) * move + 0.22 * crouch;
-    const recoil = this.recoil.value;
-    const hitP = this.hitPitch.value;
-    const hitY = this.hitYaw.value;
-
-    const counter = -(this.hips.rotation.y); // undo the hip yaw so the torso keeps facing the player
-    this.spine.rotation.set(lean * 0.55 + hitP * 0.5, counter * 0.5 + twist * 0.4 + hitY * 0.4, -Math.cos(phase) * 0.03 * move);
-    this.chest.rotation.set(
-      lean * 0.45 + breathe - this.aimPitch * 0.3 * aim - recoil * 0.035 + hitP * 0.5,
-      counter * 0.5 + twist * 0.6 + hitY * 0.6,
-      0
-    );
-    const torsoPitch = this.spine.rotation.x + this.chest.rotation.x;
-    const torsoYaw = this.hips.rotation.y + this.spine.rotation.y + this.chest.rotation.y;
-
-    // Rifle: low ready while moving, shouldered and aimed when engaged.
-    const sway = 1 - aim * 0.7;
-    _vA.lerpVectors(RIFLE_POS_LOW, RIFLE_POS_AIM, aim);
-    _vA.y += Math.abs(Math.cos(phase)) * 0.012 * move;
-    _vA.z -= recoil * 0.045;
-    this.rifle.position.copy(_vA);
-    const lowPitch = 0.5 - 0.15 * run;
-    const aimRifle = -this.aimPitch - torsoPitch;
-    this.rifle.rotation.set(
-      // (+ hitP: a flinch knocks the muzzle off target instead of being stabilised)
-      THREE.MathUtils.lerp(lowPitch, aimRifle, aim) - recoil * 0.11 + hitP * 0.9 + Math.sin(t * 0.9) * 0.012 * sway +
-        Math.sin(phase * 2) * 0.03 * move * (1 - aim),
-      // Point down the line of sight; at low ready angle the muzzle slightly across the body.
-      -torsoYaw + THREE.MathUtils.lerp(0.28, 0, aim) + hitY * 0.8 + Math.sin(t * 0.7 + 1.3) * 0.012 * sway,
-      THREE.MathUtils.lerp(0.25, 0.04, aim) // canted at low ready
-    );
-
-    // Head: look at the player, cheek-weld when aiming, snap on headshots.
-    this.head.rotation.set(
-      -this.aimPitch * (0.6 - 0.25 * aim) + aim * 0.16 - torsoPitch * 0.6 + this.hitHead.value * 0.6,
-      -torsoYaw * 0.92,
-      aim * 0.1
-    );
-
-    // Reload: cant the rifle, bring it in, and move the support hand to the magazine.
-    const rl = this.reloadProgress > 0 ? Math.sin(Math.min(1, this.reloadProgress) * Math.PI) : 0;
-    if (rl > 0) {
-      this.rifle.rotation.x += 0.35 * rl;
-      this.rifle.rotation.z += 0.55 * rl;
-      this.rifle.position.z -= 0.06 * rl;
-      this.rifle.position.y -= 0.04 * rl;
-    }
-    // (own scratch vector: solveArm overwrites the shared ones)
-    const supportWrist = rl > 0 ? _vSupport.lerpVectors(RIFLE_FORE_WRIST, RIFLE_MAG_WRIST, smooth(0.1, 0.6, rl)) : RIFLE_FORE_WRIST;
-
-    // Arms: 2-bone IK onto the rifle, hands take the rifle's orientation.
-    this.rifle.updateMatrix();
-    this.solveArm(this.uArmR, this.fArmR, this.handR, -1, RIFLE_GRIP_WRIST, POLE_R);
-    this.solveArm(this.uArmL, this.fArmL, this.handL, 1, supportWrist, POLE_L);
-  }
-
-  /**
-   * Analytic two-bone IK in chest space. The upper arm's local -Y points to the
-   * elbow and the forearm bends about local X toward +Z.
-   */
-  private solveArm(
-    upper: THREE.Group,
-    fore: THREE.Group,
-    hand: THREE.Group,
-    sx: number,
-    wristOnRifle: THREE.Vector3,
-    pole: THREE.Vector3
-  ): void {
-    const a = UPPER_ARM_LEN;
-    const b = FOREARM_LEN;
-    const S = _vA.set(sx * SHOULDER.x, SHOULDER.y, SHOULDER.z);
-    const T = _vB.copy(wristOnRifle).applyMatrix4(this.rifle.matrix); // wrist target, chest space
-
-    const d = _vC.subVectors(T, S);
-    let dist = d.length();
-    if (dist < 1e-5) return;
-    d.divideScalar(dist);
-    dist = THREE.MathUtils.clamp(dist, Math.abs(a - b) + 0.02, a + b - 0.002);
-    T.copy(S).addScaledVector(d, dist); // reachable target
-
-    const cosA = THREE.MathUtils.clamp((a * a + dist * dist - b * b) / (2 * a * dist), -1, 1);
-    const sinA = Math.sqrt(1 - cosA * cosA);
-
-    // Pole direction orthogonal to the shoulder→target line
-    const p = _vD.copy(pole).addScaledVector(d, -pole.dot(d));
-    if (p.lengthSq() < 1e-6) p.set(0, -1, 0).addScaledVector(d, d.y);
-    p.normalize();
-
-    // Elbow position, then the upper arm basis (Y = elbow→shoulder, Z toward the target)
-    const E = _vE.copy(S).addScaledVector(d, cosA * a).addScaledVector(p, sinA * a);
-    const yAxis = _vD.subVectors(S, E).normalize(); // reuse _vD (pole no longer needed)
-    const toT = _vC.subVectors(T, E); // reuse _vC
-    const zAxis = toT.addScaledVector(yAxis, -toT.dot(yAxis));
-    if (zAxis.lengthSq() < 1e-8) zAxis.set(0, 0, 1);
-    zAxis.normalize();
-    const xAxis = _vA.crossVectors(yAxis, zAxis); // reuse _vA (S no longer needed)
-    _mA.makeBasis(xAxis, yAxis, zAxis);
-    upper.quaternion.setFromRotationMatrix(_mA);
-
-    // Forearm: rotate about X so local -Y points from the elbow at the target.
-    _qA.copy(upper.quaternion).invert();
-    const tl = _vC.copy(T).sub(_vE.set(sx * SHOULDER.x, SHOULDER.y, SHOULDER.z)).applyQuaternion(_qA);
-    const vy = tl.y + a;
-    const vz = tl.z;
-    fore.rotation.set(Math.atan2(-vz, -vy), 0, 0);
-
-    // Hand: match the rifle's orientation (chest space → hand-local).
-    _qB.copy(upper.quaternion).multiply(fore.quaternion).invert();
-    hand.quaternion.copy(_qB).multiply(this.rifle.quaternion);
+    const pose: OperatorPoseState = {
+      time: this.time,
+      yaw: this.yaw,
+      hipYaw: this.hipYaw,
+      velX: this.velX,
+      velZ: this.velZ,
+      gaitPhase: this.gaitPhase,
+      moveAmt: this.moveAmt,
+      runAmt: this.runAmt,
+      crouchAmt: this.crouchAmt,
+      crouchTarget: this.crouchTarget,
+      aimWanted: this.aimWanted,
+      aimBlend: this.aimBlend,
+      aimPitch: this.aimPitch,
+      reloadProgress: this.reloadProgress,
+      recoil: this.recoil,
+      hitPitch: this.hitPitch,
+      hitYaw: this.hitYaw,
+      hitHead: this.hitHead,
+    };
+    updateOperatorAlivePose(this.bones, pose, dt, pitchToPlayer, isSprinting);
+    this.hipYaw = pose.hipYaw;
+    this.gaitPhase = pose.gaitPhase;
+    this.moveAmt = pose.moveAmt;
+    this.runAmt = pose.runAmt;
+    this.crouchAmt = pose.crouchAmt;
+    this.aimBlend = pose.aimBlend;
+    this.aimPitch = pose.aimPitch;
   }
 
   // --------------------------------------------------------------------------
   // DEATH
   // --------------------------------------------------------------------------
-  private static readonly DEATH_FALL = 0.95;
-  private static readonly DEATH_LIE = 1.0;
-  private static readonly DEATH_SINK = 0.45;
+  private static readonly DEATH_FALL = OPERATOR_DEATH_FALL;
+  private static readonly DEATH_LIE = OPERATOR_DEATH_LIE;
+  private static readonly DEATH_SINK = OPERATOR_DEATH_SINK;
 
   private animateDeath(dt: number): void {
-    this.deathTimer += dt;
-    const t = this.deathTimer;
-    const v = this.deathVariant;
-    const side = this.deathSide;
-
-    // Drop the rifle shortly after the hit: it leaves the hands and falls on its own.
-    if (!this.rifleDetached && t > 0.12) {
-      this.rifleDetached = true;
-      this.group.updateMatrixWorld(true);
-      this.scene.attach(this.rifle);
-      this.rifleVel.set((Math.random() - 0.5) * 1.2, 0.6, (Math.random() - 0.5) * 1.2);
-      this.rifleSpin.set((Math.random() - 0.5) * 6, (Math.random() - 0.5) * 4, (Math.random() - 0.5) * 8);
-    }
-    if (this.rifleDetached) {
-      const groundY = this.deathGroundY + 0.04;
-      if (this.rifle.position.y > groundY) {
-        this.rifleVel.y -= 9.8 * dt;
-        this.rifle.position.addScaledVector(this.rifleVel, dt);
-        this.rifle.rotation.x += this.rifleSpin.x * dt;
-        this.rifle.rotation.y += this.rifleSpin.y * dt;
-        this.rifle.rotation.z += this.rifleSpin.z * dt;
-        if (this.rifle.position.y <= groundY) {
-          // Settle flat on its side
-          this.rifle.position.y = groundY;
-          this.rifle.rotation.set(0, this.rifle.rotation.y, Math.PI * 0.5);
-        }
-      }
-    }
-
-    const buckle = smooth(0, 0.32, t); // knees give way
-    const fall = easeInQuad(clamp01((t - 0.14) / (Enemy.DEATH_FALL - 0.14)));
-    const settle = smooth(Enemy.DEATH_FALL - 0.05, Enemy.DEATH_FALL + 0.25, t);
-
-    // Limp arms (hands may brush the ground; they don't hold the body up)
-    const limp = smooth(0.05, 0.4, t);
-    // Limp arm targets (shoulder-local): flung wide on the back, reaching forward face-down.
-    const armX = v === 'back' ? -0.9 : v === 'side' ? -0.55 : -0.25;
-    const armZ = v === 'back' ? 1.4 : v === 'side' ? 1.1 : 0.45;
-    this.uArmR.quaternion.slerp(_qA.setFromEuler(_eA.set(armX, 0, -armZ)), limp * 0.25);
-    this.uArmL.quaternion.slerp(_qA.setFromEuler(_eA.set(armX, 0, armZ)), limp * 0.25);
-    this.fArmR.rotation.x = damp(this.fArmR.rotation.x, -0.5, 6, dt);
-    this.fArmL.rotation.x = damp(this.fArmL.rotation.x, -0.4, 6, dt);
-
-    if (v === 'back') {
-      // Knees buckle, torso arches, falls onto the back.
-      this.thighL.rotation.x = -0.55 * buckle + 0.35 * fall;
-      this.thighR.rotation.x = -0.35 * buckle + 0.45 * fall;
-      this.shinL.rotation.x = 1.1 * buckle - 0.8 * fall;
-      this.shinR.rotation.x = 0.8 * buckle - 0.55 * fall;
-      this.spine.rotation.x = -0.25 * buckle - 0.1 * fall;
-      this.chest.rotation.x = -0.2 * buckle;
-      this.head.rotation.x = -0.35 * buckle + 0.2 * settle;
-      this.hips.position.y = THREE.MathUtils.lerp(HIPS_REST_Y, 0.62, buckle);
-      this.group.rotation.x = -fall * (Math.PI * 0.47);
-      this.group.position.y = this.deathGroundY + fall * 0.12;
-    } else if (v === 'forward') {
-      // Drops to the knees, then tips over face-down; the legs straighten and
-      // the torso uncurls as it goes so the body ends up lying flat.
-      this.thighL.rotation.x = -1.25 * buckle + 1.25 * fall;
-      this.thighR.rotation.x = -1.05 * buckle + 1.05 * fall;
-      this.shinL.rotation.x = 1.75 * buckle - 1.62 * fall;
-      this.shinR.rotation.x = 1.6 * buckle - 1.45 * fall;
-      this.footL.rotation.x = 0.5 * fall;
-      this.footR.rotation.x = 0.4 * fall;
-      this.spine.rotation.x = 0.35 * buckle - 0.32 * fall;
-      this.chest.rotation.x = 0.3 * buckle - 0.3 * fall;
-      this.head.rotation.x = 0.4 * buckle - 0.75 * settle;
-      this.head.rotation.y = 0.9 * settle * side; // face turned to one side
-      this.hips.position.y = THREE.MathUtils.lerp(THREE.MathUtils.lerp(HIPS_REST_Y, 0.5, buckle), HIPS_REST_Y, fall);
-      this.group.rotation.x = fall * 1.5;
-      this.group.position.y = this.deathGroundY;
-    } else {
-      // Spins with the hit and collapses sideways.
-      this.hips.rotation.y += side * 2.2 * dt * (1 - fall);
-      this.thighL.rotation.x = -0.6 * buckle;
-      this.thighR.rotation.x = -0.2 * buckle;
-      this.shinL.rotation.x = 1.0 * buckle;
-      this.shinR.rotation.x = 0.5 * buckle;
-      this.spine.rotation.z = side * 0.3 * buckle;
-      this.chest.rotation.z = side * 0.2 * buckle;
-      this.head.rotation.z = side * 0.4 * buckle;
-      this.hips.position.y = THREE.MathUtils.lerp(HIPS_REST_Y, 0.66, buckle);
-      this.group.rotation.z = -side * fall * (Math.PI * 0.46);
-      this.group.position.y = this.deathGroundY + fall * 0.1;
-    }
-
-    // Keep the body on top of the ground: lift it until the lowest joint rests at
-    // limb thickness above the ground. (The fall pivots at the feet, so kneeling
-    // or bent poses would otherwise rotate partly underground.)
-    this.group.updateMatrixWorld(true);
-    let minY = Infinity;
-    for (const bone of this.deathContactBones) {
-      bone.getWorldPosition(_vA);
-      if (_vA.y < minY) minY = _vA.y;
-    }
-    const floor = this.deathGroundY + 0.09;
-    if (minY < floor) this.group.position.y += floor - minY;
-
-    // Lie still, then sink into the ground before removal.
-    const sinkStart = Enemy.DEATH_FALL + Enemy.DEATH_LIE;
-    if (t > sinkStart) {
-      const k = clamp01((t - sinkStart) / Enemy.DEATH_SINK);
-      this.group.position.y -= k * 0.7;
-      if (this.rifleDetached) this.rifle.position.y = this.deathGroundY + 0.04 - k * 0.3;
-    }
-    if (t >= sinkStart + Enemy.DEATH_SINK) {
+    const d: OperatorDeathState = {
+      deathTimer: this.deathTimer,
+      deathVariant: this.deathVariant,
+      deathSide: this.deathSide,
+      rifleDetached: this.rifleDetached,
+      rifleVel: this.rifleVel,
+      rifleSpin: this.rifleSpin,
+      deathGroundY: this.deathGroundY,
+    };
+    const done = updateOperatorDeathPose(
+      this.group,
+      this.bones,
+      this.deathContactBones,
+      this.scene,
+      d,
+      dt
+    );
+    this.deathTimer = d.deathTimer;
+    this.rifleDetached = d.rifleDetached;
+    if (done) {
       this.state = 'DEAD';
     }
   }
@@ -1933,7 +2377,7 @@ export class Enemy {
   public dispose(scene: THREE.Scene): void {
     this.releaseFireToken();
     scene.remove(this.group);
-    if (this.rifleDetached) this.rifle.removeFromParent();
+    if (this.rifleDetached) this.bones.rifle.removeFromParent();
     // Geometry is shared across all enemies (blueprint): only per-enemy materials are freed.
     for (const kind of MAT_KINDS) this.materials[kind].dispose();
     this.muzzleFlashMesh.geometry.dispose();

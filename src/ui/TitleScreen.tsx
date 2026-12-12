@@ -1,31 +1,45 @@
-import React, { useRef } from 'react';
+import React, { useRef, useState } from 'react';
 import { Gamepad2, Maximize2, Minimize2 } from 'lucide-react';
 import { GameLogo, HintBar, MenuItem } from './primitives';
+import { OnlineModal } from './OnlineModal';
 import type { PersonalRecord } from './settings';
 import { useMenuNav } from './useMenuNav';
 import { useFullscreen } from './fullscreen';
-import type { FpsGameEngine } from '../game/FpsEngine';
+import type { FpsGameEngine, HudSnapshot } from '../game/FpsEngine';
 
 export function TitleScreen({
   engine,
   enabled,
+  hud,
   record,
   gamepadName,
+  onlineBusy,
+  onlineError,
   onPlay,
+  onHostOnline,
+  onJoinOnline,
+  onClearOnlineError,
   onSettings,
   onControls,
 }: {
   engine: React.RefObject<FpsGameEngine | null>;
   enabled: boolean;
+  hud: HudSnapshot;
   record: PersonalRecord;
   gamepadName: string | null;
+  onlineBusy: null | 'host' | 'join';
+  onlineError: string | null;
   onPlay: () => void;
+  onHostOnline: (mode: 'COOP_WAVES' | 'PVP_1V1', targetKills: number) => void;
+  onJoinOnline: (code: string) => void;
+  onClearOnlineError: () => void;
   onSettings: () => void;
   onControls: () => void;
 }): React.ReactElement {
   const root = useRef<HTMLDivElement | null>(null);
+  const [onlineOpen, setOnlineOpen] = useState(false);
   const { isFullscreen, isSupported, isStandalone, toggle } = useFullscreen();
-  useMenuNav(engine, { enabled, root });
+  useMenuNav(engine, { enabled: enabled && !onlineOpen, root });
 
   return (
     <div ref={root} className="fixed inset-0 z-30 ui-fade-in">
@@ -50,8 +64,20 @@ export function TitleScreen({
         <GameLogo />
       </div>
 
-      <nav className="absolute left-[6vw] top-[42vh] w-[min(420px,80vw)] flex flex-col gap-1 ui-rise-in" style={{ animationDelay: '80ms' }}>
-        <MenuItem label="Deploy" sub="Start a new mission" onClick={onPlay} sound="confirm" autoFocus />
+      <nav
+        inert={onlineOpen}
+        className="absolute left-[6vw] top-[40vh] w-[min(420px,80vw)] flex flex-col gap-1 ui-rise-in"
+        style={{ animationDelay: '80ms' }}
+      >
+        <MenuItem label="Deploy" sub="Start a solo mission" onClick={onPlay} sound="confirm" autoFocus />
+        <MenuItem
+          label="Online (2P)"
+          sub="Co-op Waves or 1v1 PvP with a friend"
+          onClick={() => {
+            onClearOnlineError();
+            setOnlineOpen(true);
+          }}
+        />
         <MenuItem label="Settings" sub="Controls, graphics and audio" onClick={onSettings} />
         <MenuItem label="Controls" sub="Keyboard, mouse, controller and touch" onClick={onControls} />
       </nav>
@@ -93,6 +119,22 @@ export function TitleScreen({
           <span className="font-mono-tabular">v1.0</span>
         </div>
       </div>
+
+      {onlineOpen && (
+        <OnlineModal
+          engine={engine}
+          enabled={enabled && onlineOpen}
+          hud={hud}
+          busy={onlineBusy}
+          error={onlineError}
+          onHost={onHostOnline}
+          onJoin={onJoinOnline}
+          onClose={() => {
+            onClearOnlineError();
+            setOnlineOpen(false);
+          }}
+        />
+      )}
     </div>
   );
 }
